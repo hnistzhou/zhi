@@ -281,7 +281,7 @@ export function apply(ctx, config = {}) {
 
       const added = [];
       try {
-        const text = await runZhiCli(["context"], config, { timeoutMs: 2500 });
+        const text = await runZhiCli(["context", "--harness", "dsh"], config, { timeoutMs: 2500 });
         if (text) added.push({ name: "zhi:context", text });
       } catch {
         // Fail-open

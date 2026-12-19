@@ -3,14 +3,27 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { LlmClient } from "./llm.ts";
+import type { ModelEndpointConfig } from "@zhi/core";
+import { createLlmClient, type LlmClient } from "./llm.ts";
 
-export type HostRunnerName = "codex-exec" | "dsh-headless";
+export type HostRunnerName =
+  | "codex-exec"
+  | "dsh-headless"
+  | "opencode-run"
+  | "in-host";
 
 export const DEFAULT_HOST_RUNNERS: HostRunnerName[] = [
   "codex-exec",
+  "opencode-run",
   "dsh-headless",
 ];
+
+export const DEFAULT_HARNESS_RUNNERS: Record<string, HostRunnerName> = {
+  codex: "codex-exec",
+  opencode: "opencode-run",
+  dsh: "in-host",
+  antigravity: "in-host",
+};
 
 export interface CommandExecutionInput {
   bin: string;
@@ -126,6 +139,26 @@ export function detectMacOsSystemProxyEnv(
   } catch {
     return {};
   }
+}
+
+function extractOpenCodeNdjsonText(raw: string): string {
+  const textParts: string[] = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const ev = JSON.parse(trimmed) as {
+        type?: string;
+        part?: { text?: string };
+      };
+      if (ev.type === "text" && typeof ev.part?.text === "string") {
+        textParts.push(ev.part.text);
+      }
+    } catch {
+      // Ignore non-JSON diagnostic lines
+    }
+  }
+  return textParts.length > 0 ? textParts.join("\n") : raw;
 }
 
 function extractJsonObject(raw: string): string {
@@ -270,16 +303,46 @@ export function createHostCliLlmClient(
 
           if (runner === "dsh-headless") {
             const dshBin = resolveBinary("dsh", [
+              "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
               "/opt/homebrew/bin/dsh",
               "/usr/local/bin/dsh",
             ]);
             const res = await executor({
               bin: dshBin,
-              args: ["--profile", "headless", combinedPrompt],
+              args: [
+                "--profile",
+                "headless",
+                "--approval-policy",
+                "never",
+                "-",
+              ],
+              stdin: combinedPrompt,
               env: childEnv,
               timeoutMs,
             });
             return JSON.parse(extractJsonObject(res.stdout)) as T;
+          }
+
+          if (runner === "opencode-run") {
+            const opencodeBin = resolveBinary("opencode", [
+              "/opt/homebrew/bin/opencode",
+              "/usr/local/bin/opencode",
+              path.join(os.homedir(), ".local/bin/opencode"),
+            ]);
+            const res = await executor({
+              bin: opencodeBin,
+              args: [
+                "run",
+                "--archived",
+                "--format",
+                "json",
+                combinedPrompt,
+              ],
+              env: childEnv,
+              timeoutMs,
+            });
+            const extractedText = extractOpenCodeNdjsonText(res.stdout);
+            return JSON.parse(extractJsonObject(extractedText)) as T;
           }
 
           errors.push(`unknown runner "${runner}"`);
@@ -292,5 +355,86 @@ export function createHostCliLlmClient(
         `All host CLI LLM runners failed (${errors.join(" | ")})`,
       );
     },
+  };
+}
+
+export type HarnessLlmResolution =
+  | { mode: "llm"; client: LlmClient; runner: string }
+  | { mode: "in-host"; reason: string }
+  | { mode: "none"; reason: string };
+
+export type HarnessLlmResolver = (harness: string) => HarnessLlmResolution;
+
+/**
+ * Source-affinity LLM resolver (Spec 02 §4.1):
+ * - Conversations from a specific harness are routed strictly to that harness's own runner
+ *   (no cross-provider leakage unless allow_cross_provider_fallback is explicitly enabled).
+ * - Harnesses without a headless CLI (e.g. antigravity) resolve to "in-host" so launchd
+ *   leaves their inbox intact and reminds the user when starting that harness.
+ * - Harness-less manual ingests ("ingest") use the configured default runner list.
+ */
+export function createHarnessLlmResolver(
+  config: ModelEndpointConfig | null | undefined,
+  options: Omit<HostCliRunnerOptions, "runners"> = {},
+): HarnessLlmResolver {
+  if (!config) {
+    return () => ({ mode: "none", reason: "no_model_configured" });
+  }
+
+  if (config.provider !== "host") {
+    const client = createLlmClient(config);
+    return () => ({ mode: "llm", client, runner: config.provider });
+  }
+
+  const defaultRunners = (
+    config.runners && config.runners.length > 0
+      ? config.runners
+      : DEFAULT_HOST_RUNNERS
+  ).filter((r) => r !== "in-host");
+
+  const mapping: Record<string, string> = {
+    ...DEFAULT_HARNESS_RUNNERS,
+    ...(config.harness_runners ?? {}),
+  };
+  const allowFallback = Boolean(config.allow_cross_provider_fallback);
+
+  return (harness: string): HarnessLlmResolution => {
+    const normalized = harness.trim().toLowerCase();
+
+    if (normalized === "ingest" || normalized === "manual" || normalized === "generic") {
+      if (defaultRunners.length === 0) {
+        return { mode: "none", reason: "no_default_runners" };
+      }
+      return {
+        mode: "llm",
+        client: createHostCliLlmClient({ ...options, runners: defaultRunners }),
+        runner: defaultRunners[0]!,
+      };
+    }
+
+    const assigned = mapping[normalized];
+    if (!assigned || assigned === "in-host") {
+      if (allowFallback && defaultRunners.length > 0) {
+        return {
+          mode: "llm",
+          client: createHostCliLlmClient({ ...options, runners: defaultRunners }),
+          runner: defaultRunners[0]!,
+        };
+      }
+      return {
+        mode: "in-host",
+        reason: `${normalized} has no headless CLI runner; consolidate inside ${normalized}`,
+      };
+    }
+
+    const runnerList = allowFallback
+      ? Array.from(new Set([assigned, ...defaultRunners]))
+      : [assigned];
+
+    return {
+      mode: "llm",
+      client: createHostCliLlmClient({ ...options, runners: runnerList }),
+      runner: assigned,
+    };
   };
 }

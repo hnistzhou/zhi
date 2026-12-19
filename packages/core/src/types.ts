@@ -71,6 +71,8 @@ export interface ModelEndpointConfig {
   model: string;
   api_key_env: string;
   runners?: string[] | undefined;
+  harness_runners?: Record<string, string> | undefined;
+  allow_cross_provider_fallback?: boolean | undefined;
 }
 
 export interface LoopConfig {

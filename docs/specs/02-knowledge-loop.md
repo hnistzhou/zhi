@@ -2,7 +2,7 @@
 
 > 对齐宪法：[docs/CONSTITUTION.md](../CONSTITUTION.md)（第 2、3、4、5、6、7、8、9、10、11 条）
 > 前置架构：[docs/specs/01-system-architecture.md](01-system-architecture.md)
-> 状态：定稿 v1.0
+> 状态：定稿 v1.1（来源亲和分桶提取 + 宿主内手动/定时沉淀桥接）
 
 ---
 
@@ -24,7 +24,7 @@
 
 | 档位 | 内容 | 时机与执行者 | 预算与边界 |
 | :--- | :--- | :--- | :--- |
-| **A. 启动强制注入**（底盘） | ① `profile/preferences.md` + `principles.md`<br>② `working/active.md`（未过期项）<br>③ 今天 + 昨天 `working/daily/` 的 3–5 行摘要<br>④ 当前空间 `wiki/spaces/<slug>/_index.md` 的**纯标题目录**（无正文） | 新会话开始 / Compaction 后，由宿主 Hook 或插件**强制注入一次**进系统提示词 | 硬上限 `≤ 1500 tokens`；只靠第 ④ 项目录地图让 Agent 知道“库里有什么”，不灌正文 |
+| **A. 启动强制注入**（底盘） | ① `profile/preferences.md` + `principles.md`<br>② `working/active.md`（未过期项）<br>③ 今天 + 昨天 `working/daily/` 的 3–5 行摘要<br>④ 当前空间 `wiki/spaces/<slug>/_index.md` 的**纯标题目录**（无正文）<br>⑤ 若当前宿主存在待沉淀的未处理会话（如无无头 CLI 的 `antigravity`，或上次后台失败的同源队列），附 1 行精简提醒 | 新会话开始 / Compaction 后，由宿主 Hook 或插件**强制注入一次**进系统提示词 | 硬上限 `≤ 1500 tokens`；只靠第 ④ 项目录地图让 Agent 知道“库里有什么”，不灌正文 |
 | **B. 首轮静默预召回**（兜底） | 用用户的第一条实质任务消息做一次极快（`< 400ms`）混合检索，只取超过高置信阈值的 Top-3 摘要卡片 | 仅首轮由宿主插件静默注入上下文，**不消耗 Agent 工具调用** | 硬上限 `≤ 600 tokens`；低于置信阈值不注入；同一会话已注入 ID 去重 |
 | **C. 任务中按需调工具**（`zhi_search` / `zhi_read`） | 完整 Wiki 页、历史演进、导入资料原文与双链展开 | 仅命中下方触发点时由 Agent 主动调用 | 渐进展开，用多少读多少 |
 
@@ -88,42 +88,40 @@
 
 ---
 
-## 4. 无头宿主模型执行器（`HostCliLlmRunner`）
+## 4. 来源亲和无头执行器与宿主内沉淀桥接
 
-为在不安装本地 Chat LLM、不配额外 API Key 的前提下让定时任务无人值守跑通，`packages/pipeline` 新增统一的 `HostCliLlmRunner`，按配置顺序自动选择本机已登录的宿主 CLI 无头执行：
+为同时满足 **「不安装本地 Chat LLM」**、**「原始对话绝不跨厂商泄露」**、以及 **「单一宿主没额度不阻塞其他宿主」** 三项原则，`zhi` 实行 **来源亲和分桶提取（Source-Affinity Bucketing） + 本地纯代码跨端合并**：
 
-### 4.1 宿主执行器优先级（默认顺序，可在 `config.yaml` 调整）
+### 4.1 按来源分桶路由（默认严禁跨厂商代跑）
 
-1. **显式 BYOK（如用户主动配置）**：若 `config.yaml` 中 `consolidate` 配了 `openai-compatible` / `anthropic`，直接走 HTTP API。
-2. **`codex-exec`（默认首选无头执行器）**：
-   ```bash
-   codex exec \
-     --ephemeral \
-     --sandbox read-only \
-     --skip-git-repo-check \
-     --ignore-user-config \
-     --output-schema <tmp-schema.json> \
-     -
-   ```
-   - 复用本机 `~/.codex` 已有认证与模型；
-   - `--ephemeral` 不落盘垃圾会话；
-   - `--sandbox read-only` 禁止修改任何文件；
-   - `--ignore-user-config` 不加载用户插件/hooks，避免干扰；
-   - `--output-schema` 原生强制返回合法 JSON。
-3. **`dsh-headless`（自动回退执行器）**：
-   ```bash
-   dsh --profile headless "<prompt>"
-   ```
-   - 当 `codex` 不可用或超时失败时自动回退到本机 DSH 无头模式，解析其返回的 JSON。
+`staging/inbox/*.jsonl` 每条事件均带 `harness` 来源标签。`zhi consolidate --daily` 内部按来源分桶，每桶独立调用本家模型并独立容错：
 
-### 4.2 防递归自污染硬约束
+| 来源桶 | 默认执行器 | 行为与隔离规则 |
+| :--- | :--- | :--- |
+| **`codex`** | `codex-exec`（`codex exec --ephemeral --sandbox read-only --ignore-user-config --output-schema ... -`） | 只处理 Codex 会话；若 Codex 无额度/超时，仅保留 `codex` inbox 供重试，**绝不阻塞其他桶** |
+| **`opencode`** | `opencode-run`（`opencode run --archived --format json ...`） | 只处理 OpenCode 会话，解析 NDJSON 文本事件 |
+| **`dsh`** | `in-host`（默认与 Antigravity 一致，不依赖单独配置 `headless` profile 或其他 CLI；高级用户可在 `config.yaml` 显式覆盖为 `dsh-headless` 或 `opencode-run`） | `launchd` 保留队列不跨厂商外发；下次打开 DSH 时由启动上下文给出 1 行提醒，在 DSH 内直接用宿主自身模型执行 `--prepare`/`--apply` 沉淀 |
+| **`antigravity`** | `in-host`（无无头 CLI） | `launchd` **绝不**将其对话发给别家模型；原样保留队列，在下次启动 Antigravity 会话时通过启动上下文给出 1 行提醒，由用户在 Antigravity 内手动执行 `/zhi-consolidate` 或配置 Antigravity 定时任务 |
+| **`ingest`**（手动 `zhi ingest` 外部资料，无宿主归属） | `runners` 列表（按本机已安装的无头 CLI 顺序自动探测，如 `codex-exec` / `opencode-run` / `dsh-headless`） | 仅处理外部导入文档，**绝不**用于代跑其他宿主的原始对话（除非显式配置 `allow_cross_provider_fallback: true`） |
+
+> **跨宿主记忆合并留在本地纯代码层**：各宿主只输出结构化 JSON 提案；隐式偏好双阶跨会话晋升（例如 Day 1 在 DSH + Day 2 在 Antigravity 自动合并达标）、`working/daily/` 汇总、冲突保护与 SQLite/`bge-m3` 索引刷新全部由 `zhi` 本地代码完成。
+
+### 4.2 宿主内沉淀协议（`--prepare` / `--apply`，供 Antigravity 与任意宿主手动/定时使用）
+
+对于无无头 CLI 的宿主（如 Antigravity）或希望用当前宿主会话直接沉淀的场景，`zhi` 提供两步确定性桥接命令：
+
+1. **`zhi consolidate --prepare --harness <name> --json`**：导出该宿主待处理的 `inbox` 批次（含预生成的 `raw:<id>` 映射、已有偏好候选池与输出 JSON Schema），不删除 inbox。
+2. 宿主自身模型（如 Antigravity 内的 Gemini）直接阅读上述批次并生成结构化 JSON。
+3. **`zhi consolidate --apply --harness <name>`**（从 stdin 接收 JSON）：走与无人值守完全一致的 `raw:` 溯源门禁、双阶偏好晋升、`last_ai_hash` 人工保护、`working/daily/` 更新、归档 `raw/`、清理该宿主已处理的 `inbox` 并刷新索引。
+
+### 4.3 防递归自污染硬约束
 
 - `HostCliLlmRunner` 启动任何宿主子进程时，强制注入环境变量 `ZHI_CAPTURE_DISABLED=1`。
 - `captureHookEvent`（及所有宿主 Hook 脚本）在入口第一行检查 `ZHI_CAPTURE_DISABLED=1`，命中则立即 0ms 跳过，彻底杜绝“整理任务本身又被录进 `staging/inbox/`”的死循环。
 
-### 4.3 确定性程序门禁（模型输出不直接信任）
+### 4.4 确定性程序门禁（模型输出不直接信任）
 
-宿主模型返回 JSON 后，由 `zhi` 内核程序执行硬校验再落盘：
+无论是无头 CLI 还是宿主内 `--apply` 传入的 JSON，都必须经过 `zhi` 内核程序硬校验再落盘：
 1. 每条输出必须携带本次输入中真实存在的 `raw:<id>`，缺失或伪造直接丢弃（宪法第 6 条）；
 2. 所有写入走 `writeDocumentAsAi`，用户手改过的 `.md` 自动进 `staging/conflicts/` 绝不覆盖（宪法第 2 条）；
 3. 超过单次写入上限（如单日最多新增/更新 15 篇 Wiki、3 条自动晋升偏好）自动截断防失控。
@@ -153,10 +151,20 @@
 models:
   extract:
     provider: host
-    runners: ["codex-exec", "dsh-headless"]
+    runners: ["codex-exec", "opencode-run", "dsh-headless"]
+    harness_runners:
+      codex: codex-exec
+      opencode: opencode-run
+      dsh: in-host
+      antigravity: in-host
   consolidate:
     provider: host
-    runners: ["codex-exec", "dsh-headless"]
+    runners: ["codex-exec", "opencode-run", "dsh-headless"]
+    harness_runners:
+      codex: codex-exec
+      opencode: opencode-run
+      dsh: in-host
+      antigravity: in-host
   embed:
     provider: ollama
     base_url: http://127.0.0.1:11434

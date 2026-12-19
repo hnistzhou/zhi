@@ -7,13 +7,17 @@ import { ZhiIndex } from "@zhi/index-sqlite";
 import {
   type ConsolidationExtractionPayload,
   type LlmClient,
+  applyConsolidation,
   assembleFirstTurnPreRecall,
+  assembleStartupContext,
   captureHookEvent,
   consolidate,
+  createHarnessLlmResolver,
   createHostCliLlmClient,
   getScheduleStatus,
   installSchedule,
   loadProfileCandidates,
+  prepareConsolidation,
   readPlistContent,
   rememberItem,
   uninstallSchedule,
@@ -80,7 +84,247 @@ describe("Loop Slice A: HostCliLlmRunner & anti-recursion guard", () => {
     // Second call fell back cleanly to dsh --profile headless with anti-recursion env
     expect(calls[1]!.args[0]).toBe("--profile");
     expect(calls[1]!.args[1]).toBe("headless");
+    expect(calls[1]!.args).toContain("--approval-policy");
     expect(calls[1]!.captureDisabled).toBe("1");
+  });
+
+  test("opencode-run parses NDJSON text events with ZHI_CAPTURE_DISABLED=1", async () => {
+    const calls: Array<{ bin: string; args: string[]; captureDisabled: string | undefined }> = [];
+
+    const client = createHostCliLlmClient({
+      runners: ["opencode-run"],
+      executor: async (input) => {
+        calls.push({
+          bin: path.basename(input.bin),
+          args: input.args,
+          captureDisabled: input.env.ZHI_CAPTURE_DISABLED,
+        });
+        const ndjson = [
+          JSON.stringify({ type: "step_start", timestamp: 1 }),
+          JSON.stringify({
+            type: "text",
+            part: { text: '{"daily_summary":"OpenCode summary","items":[]}' },
+          }),
+          JSON.stringify({ type: "step_finish", timestamp: 2 }),
+        ].join("\n");
+        return { stdout: ndjson, stderr: "" };
+      },
+    });
+
+    const res = await client.completeJson<ConsolidationExtractionPayload>("sys", "usr");
+    expect(res.daily_summary).toBe("OpenCode summary");
+    expect(calls.length).toBe(1);
+    expect(calls[0]!.args).toContain("run");
+    expect(calls[0]!.args).toContain("--archived");
+    expect(calls[0]!.args).toContain("--format");
+    expect(calls[0]!.args).toContain("json");
+    expect(calls[0]!.captureDisabled).toBe("1");
+  });
+
+  test("source-affinity bucketing isolates failures, defers antigravity in-host, and auto-promotes cross-harness via prepare/apply", async () => {
+    const { store, index } = await makeFixture();
+    try {
+      await store.saveConfig({
+        ...(await store.getConfig()),
+        models: {
+          extract: {
+            provider: "host",
+            base_url: "",
+            model: "host-default",
+            api_key_env: "",
+            runners: ["opencode-run", "dsh-headless", "codex-exec"],
+            harness_runners: {
+              codex: "codex-exec",
+              dsh: "dsh-headless",
+              opencode: "opencode-run",
+              antigravity: "in-host",
+            },
+          },
+          consolidate: {
+            provider: "host",
+            base_url: "",
+            model: "host-default",
+            api_key_env: "",
+            runners: ["opencode-run", "dsh-headless", "codex-exec"],
+            harness_runners: {
+              codex: "codex-exec",
+              dsh: "dsh-headless",
+              opencode: "opencode-run",
+              antigravity: "in-host",
+            },
+          },
+          embed: null,
+        },
+      });
+
+      // Capture 3 separate harness sessions
+      await captureHookEvent(store, {
+        harness: "dsh",
+        event: "Stop",
+        sessionId: "dsh-s1",
+        scope: "space:zhi",
+        text: "技术回复请结论先行，命令放后面。",
+      });
+      await captureHookEvent(store, {
+        harness: "codex",
+        event: "Stop",
+        sessionId: "codex-s1",
+        scope: "space:zhi",
+        text: "Codex private debugging session.",
+      });
+      await captureHookEvent(store, {
+        harness: "antigravity",
+        event: "Stop",
+        sessionId: "agy-s1",
+        scope: "space:zhi",
+        text: "写技术回复先给结论，不要客套。",
+      });
+
+      const calledRunners: string[] = [];
+      const resolver = createHarnessLlmResolver(
+        (await store.getConfig()).models.consolidate,
+        {
+          executor: async (input) => {
+            const bin = path.basename(input.bin);
+            calledRunners.push(bin);
+
+            // Simulate Codex out-of-quota failure
+            if (bin === "codex") {
+              throw new Error("429 quota exceeded");
+            }
+
+            // DSH succeeds and extracts preference candidate #1
+            if (bin === "dsh") {
+              const promptText = input.stdin ?? "";
+              // Privacy invariant: DSH must NEVER see Codex or Antigravity transcripts
+              expect(promptText).not.toContain("Codex private debugging session");
+              expect(promptText).not.toContain("写技术回复先给结论");
+              const rawMatch = /\[(raw:[0-9A-Z]+)\]/.exec(promptText);
+              const rawRef = rawMatch?.[1] ?? "";
+              return {
+                stdout: JSON.stringify({
+                  daily_summary: "DSH session summary",
+                  items: [
+                    {
+                      title: "技术回复结论先行",
+                      content: "技术回复先给结论，命令放后面。",
+                      scope: "personal",
+                      kind: "preference",
+                      entities: [],
+                      supersedes: [],
+                      sources: [rawRef],
+                      ttl_days: null,
+                    },
+                  ],
+                }),
+                stderr: "",
+              };
+            }
+
+            throw new Error(`Unexpected runner invoked: ${bin}`);
+          },
+        },
+      );
+
+      // Nightly unattended consolidate runs all buckets independently
+      const nightly = await consolidate(store, index, {
+        mode: "daily",
+        llmResolver: resolver,
+        now: new Date("2026-12-19T23:00:00Z"),
+      });
+
+      // DSH succeeded, Codex failed independently, Antigravity was deferred in-host
+      expect(nightly.processedHarnesses).toEqual(["dsh"]);
+      expect(nightly.failedHarnesses.codex).toContain("429 quota exceeded");
+      expect(nightly.deferredHarnesses.antigravity).toBe(1);
+      expect(nightly.candidateRecorded).toBe(1);
+      expect(nightly.autoPromotedPreferences).toEqual([]);
+
+      // Only DSH inbox file was removed; Codex (failed) & Antigravity (deferred) remain safely queued
+      const remainingInbox = (await store.storage.list("staging/inbox")).map((f) => f.path);
+      expect(remainingInbox.length).toBe(2);
+      expect(remainingInbox.some((p) => p.includes("codex"))).toBe(true);
+      expect(remainingInbox.some((p) => p.includes("antigravity"))).toBe(true);
+      expect(remainingInbox.some((p) => p.includes("dsh"))).toBe(false);
+
+      // Startup context inside Antigravity now reminds the user of 1 pending session
+      const agyCtxBefore = await assembleStartupContext(store, {
+        currentSpace: "space:zhi",
+        harness: "antigravity",
+        now: new Date("2026-12-20T09:00:00Z"),
+      });
+      expect(agyCtxBefore.pendingConsolidationCount).toBe(1);
+      expect(agyCtxBefore.text).toContain("Pending Consolidation");
+      expect(agyCtxBefore.text).toContain("/zhi-consolidate");
+
+      // User runs /zhi-consolidate inside Antigravity: prepare -> Gemini extracts -> apply
+      const prepared = await prepareConsolidation(store, index, {
+        harness: "antigravity",
+        now: new Date("2026-12-20T09:05:00Z"),
+      });
+      expect(prepared.inboxFiles.length).toBe(1);
+      expect(prepared.rawIds.length).toBe(1);
+      expect(prepared.userPrompt).toContain("写技术回复先给结论");
+      expect(prepared.userPrompt).toContain("技术回复结论先行"); // existing candidate hint injected
+      expect(prepared.userPrompt).not.toContain("Codex private debugging session");
+
+      const applied = await applyConsolidation(
+        store,
+        index,
+        {
+          daily_summary: "Antigravity in-host summary",
+          items: [
+            {
+              title: "技术回复结论先行",
+              content: "所有技术回复先给结论，不写客套。",
+              scope: "personal",
+              kind: "preference",
+              sources: [`raw:${prepared.rawIds[0]}`],
+            },
+          ],
+        },
+        {
+          harness: "antigravity",
+          now: new Date("2026-12-20T09:05:30Z"),
+        },
+      );
+
+      // Cross-harness merge (Day 1 DSH + Day 2 Antigravity) auto-promotes to profile/preferences.md!
+      expect(applied.processedHarnesses).toEqual(["antigravity"]);
+      expect(applied.autoPromotedPreferences).toContain("技术回复结论先行");
+      expect((await loadProfileCandidates(store)).length).toBe(0);
+
+      const prefs = await store.storage.read("profile/preferences.md");
+      expect(prefs?.content).toContain("技术回复结论先行");
+      expect(prefs?.content).toContain("auto-promoted");
+
+      // After apply, Antigravity startup reminder disappears while Codex's failed inbox is untouched
+      const agyCtxAfter = await assembleStartupContext(store, {
+        currentSpace: "space:zhi",
+        harness: "antigravity",
+        now: new Date("2026-12-20T09:10:00Z"),
+      });
+      expect(agyCtxAfter.pendingConsolidationCount).toBe(0);
+      expect(agyCtxAfter.text).not.toContain("Pending Consolidation");
+
+      const finalInbox = (await store.storage.list("staging/inbox")).map((f) => f.path);
+      expect(finalInbox.length).toBe(1);
+      expect(finalInbox[0]).toContain("codex");
+
+      // Default mapping treats both antigravity and dsh as in-host for cross-user stability
+      const defaultResolver = createHarnessLlmResolver({
+        provider: "host",
+        base_url: "",
+        model: "host-default",
+        api_key_env: "",
+      });
+      expect(defaultResolver("antigravity").mode).toBe("in-host");
+      expect(defaultResolver("dsh").mode).toBe("in-host");
+      expect(defaultResolver("codex").mode).toBe("llm");
+      expect(defaultResolver("opencode").mode).toBe("llm");
+    } finally {
+      index.close();
+    }
   });
 
   test("captureHookEvent skips immediately when ZHI_CAPTURE_DISABLED=1", async () => {

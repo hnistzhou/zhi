@@ -10,18 +10,20 @@ import {
 import { ZhiIndex } from "@zhi/index-sqlite";
 import { runStdioMcpServer } from "@zhi/mcp";
 import {
+  type ConsolidationExtractionPayload,
+  applyConsolidation,
   assembleFirstTurnPreRecall,
   assembleStartupContext,
   captureHookEvent,
   consolidate,
   createEmbeddingProvider,
-  createHostCliLlmClient,
-  createLlmClient,
+  createHarnessLlmResolver,
   forgetItem,
   getScheduleStatus,
   ingestSource,
   installSchedule,
   lintStore,
+  prepareConsolidation,
   readAudit,
   recordAudit,
   rememberItem,
@@ -71,7 +73,7 @@ Commands:
   remember <content>        Persist an explicit memory/insight (--title, --kind, --scope)
   ingest <path|url>         Ingest raw text (--text), file, or URL into raw/
   forget <id|uri|path>      Retire (or --hard delete) a memory/wiki document
-  consolidate               Process inbox, extract knowledge, auto-promote preferences (--daily|--weekly)
+  consolidate               Process inbox by source harness (--daily|--weekly|--harness|--prepare|--apply)
   schedule <install|status|uninstall> Manage unattended macOS launchd consolidation jobs
   lint                      Check broken wikilinks, provenance, expired TTL, and conflicts
   audit [--limit N]         Show recent recall and write audit log entries
@@ -101,6 +103,8 @@ interface ParsedArgs {
   skipReindex: boolean;
   daily: boolean;
   weekly: boolean;
+  prepare: boolean;
+  apply: boolean;
   dailyHour: number | undefined;
   weeklyDay: number | undefined;
   noLlm: boolean;
@@ -133,6 +137,8 @@ function parseArgs(argv: string[]): ParsedArgs {
   let skipReindex = false;
   let daily = false;
   let weekly = false;
+  let prepare = false;
+  let apply = false;
   let dailyHour: number | undefined;
   let weeklyDay: number | undefined;
   let noLlm = false;
@@ -173,6 +179,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       daily = true;
     } else if (arg === "--weekly") {
       weekly = true;
+    } else if (arg === "--prepare") {
+      prepare = true;
+    } else if (arg === "--apply") {
+      apply = true;
     } else if (arg === "--no-llm") {
       noLlm = true;
     } else if (arg === "--daily-hour" || arg.startsWith("--daily-hour=")) {
@@ -252,6 +262,8 @@ function parseArgs(argv: string[]): ParsedArgs {
     skipReindex,
     daily,
     weekly,
+    prepare,
+    apply,
     dailyHour,
     weeklyDay,
     noLlm,
@@ -487,6 +499,7 @@ export async function runCli(
             : resolveSpaceFromCwd(targetDir);
         const ctx = await assembleStartupContext(store, {
           currentSpace,
+          harness: args.harness,
           maxTokens: args.maxTokens,
         });
         if (args.json) {
@@ -786,29 +799,92 @@ export async function runCli(
           return 1;
         }
         const cfg = await store.getConfig();
-        const llmCfg = cfg.models.consolidate ?? cfg.models.extract;
-        const llm = args.noLlm
-          ? undefined
-          : llmCfg?.provider === "host"
-            ? createHostCliLlmClient({ runners: llmCfg.runners })
-            : llmCfg
-              ? createLlmClient(llmCfg)
-              : undefined;
         const embedder = cfg.models.embed
           ? createEmbeddingProvider(cfg.models.embed)
           : undefined;
-        const mode = args.weekly ? "weekly" : args.daily ? "daily" : "default";
         const idx = ZhiIndex.openForStore(store);
         try {
-          const report = await consolidate(store, idx, { mode, llm, embedder });
+          if (args.prepare) {
+            const targetHarness = args.harness ?? "antigravity";
+            const bundle = await prepareConsolidation(store, idx, {
+              harness: targetHarness,
+              embedder,
+            });
+            if (args.json) {
+              io.stdout(JSON.stringify(bundle, null, 2));
+            } else if (bundle.inboxFiles.length === 0) {
+              io.stdout(`No pending inbox files for harness "${targetHarness}".`);
+            } else {
+              io.stdout(
+                `Prepared ${bundle.inboxFiles.length} inbox file(s) (${bundle.rawIds.length} raw source(s)) for harness "${targetHarness}".`,
+              );
+            }
+            return 0;
+          }
+
+          if (args.apply) {
+            const targetHarness = args.harness ?? "antigravity";
+            const rawInput =
+              args.text?.trim() ||
+              (io.readStdin ? (await io.readStdin()).trim() : "");
+            if (!rawInput) {
+              io.stderr(
+                'Usage: echo \'{"daily_summary":"...","items":[...]}\' | zhi consolidate --apply --harness <name>',
+              );
+              return 1;
+            }
+            const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(rawInput);
+            const jsonText = fenced?.[1]?.trim() ?? rawInput;
+            const payload = JSON.parse(jsonText) as ConsolidationExtractionPayload;
+            const report = await applyConsolidation(store, idx, payload, {
+              harness: targetHarness,
+              embedder,
+            });
+            if (args.json) {
+              io.stdout(JSON.stringify(report, null, 2));
+            } else {
+              io.stdout(
+                `Applied (${targetHarness}) ${report.processedInboxFiles} inbox file(s): written=${report.writtenPaths.length}, promoted=${report.autoPromotedPreferences.length}, conflicts=${report.conflictPaths.length}, rejected=${report.rejectedUnprovenanced}.`,
+              );
+            }
+            return 0;
+          }
+
+          const llmCfg = cfg.models.consolidate ?? cfg.models.extract;
+          const llmResolver = args.noLlm
+            ? undefined
+            : createHarnessLlmResolver(llmCfg);
+          const mode = args.weekly ? "weekly" : args.daily ? "daily" : "default";
+          const report = await consolidate(store, idx, {
+            mode,
+            harness: args.harness,
+            llmResolver,
+            embedder,
+          });
           if (args.json) {
             io.stdout(JSON.stringify(report, null, 2));
           } else {
+            const deferredStr = Object.entries(report.deferredHarnesses)
+              .map(([h, n]) => `${h}:${n}`)
+              .join(", ");
+            const failedStr = Object.entries(report.failedHarnesses)
+              .map(([h, msg]) => `${h}(${msg.slice(0, 80)})`)
+              .join("; ");
+            const suffix = [
+              deferredStr ? `deferred=[${deferredStr}]` : "",
+              failedStr ? `failed=[${failedStr}]` : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
             io.stdout(
-              `Consolidated (${report.mode}) ${report.processedInboxFiles} inbox file(s): archived=${report.archivedRawIds.length}, written=${report.writtenPaths.length}, promoted=${report.autoPromotedPreferences.length}, conflicts=${report.conflictPaths.length}, retired=${report.retiredExpired.length}.`,
+              `Consolidated (${report.mode}) ${report.processedInboxFiles} inbox file(s): archived=${report.archivedRawIds.length}, written=${report.writtenPaths.length}, promoted=${report.autoPromotedPreferences.length}, conflicts=${report.conflictPaths.length}, retired=${report.retiredExpired.length}.${suffix ? ` ${suffix}` : ""}`,
             );
           }
-          return 0;
+          // Return non-zero only if every requested bucket failed with zero progress
+          const failedCount = Object.keys(report.failedHarnesses).length;
+          return failedCount > 0 && report.processedInboxFiles === 0 && Object.keys(report.deferredHarnesses).length === 0
+            ? 1
+            : 0;
         } finally {
           idx.close();
         }
@@ -925,6 +1001,7 @@ export async function runCli(
               if (!state.paused) {
                 const ctx = await assembleStartupContext(store, {
                   currentSpace: scope,
+                  harness,
                   maxTokens: args.maxTokens,
                 });
                 if (ctx.text) {

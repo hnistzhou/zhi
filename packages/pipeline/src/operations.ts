@@ -20,6 +20,10 @@ import {
   pruneExpiredCandidates,
   recordProfileCandidate,
 } from "./candidates.ts";
+import {
+  CONSOLIDATION_JSON_SCHEMA,
+  type HarnessLlmResolver,
+} from "./host-runner.ts";
 import { ingestSource } from "./importers.ts";
 import type { LlmClient } from "./llm.ts";
 
@@ -658,7 +662,138 @@ export interface ConsolidateReport {
   rotatedLogPath?: string | undefined;
   rejectedUnprovenanced: number;
   retiredExpired: string[];
+  processedHarnesses: string[];
+  deferredHarnesses: Record<string, number>;
+  failedHarnesses: Record<string, string>;
   skippedReason?: string | undefined;
+}
+
+export interface PendingInboxSummary {
+  count: number;
+  oldestTimestampMs: number | null;
+}
+
+export interface PreparedConsolidationBundle {
+  harness: string;
+  inboxFiles: string[];
+  rawIds: string[];
+  rawToSessionKey: Record<string, string>;
+  existingCandidatesCount: number;
+  systemPrompt: string;
+  userPrompt: string;
+  jsonSchema: Record<string, unknown>;
+  preparedAt: string;
+}
+
+interface ParsedInboxFile {
+  path: string;
+  harness: string;
+  oldestTimestampMs: number | null;
+  ingestedRaws: Array<{
+    rawId: string;
+    rawPath?: string | undefined;
+    scope: string;
+    title: string;
+  }>;
+  hookEvents: Array<{
+    scope: ScopeRef;
+    harness?: string | undefined;
+    sessionId?: string | undefined;
+    role?: string | undefined;
+    text?: string | undefined;
+    timestamp?: string | undefined;
+  }>;
+}
+
+async function parseInboxFile(
+  store: ZhiStore,
+  filePath: string,
+): Promise<ParsedInboxFile | null> {
+  const snap = await store.storage.read(filePath);
+  if (!snap) return null;
+  const lines = snap.content
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const ingestedRaws: ParsedInboxFile["ingestedRaws"] = [];
+  const hookEvents: ParsedInboxFile["hookEvents"] = [];
+  let oldestTimestampMs: number | null = null;
+
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if (typeof parsed.timestamp === "string") {
+        const ts = Date.parse(parsed.timestamp);
+        if (!Number.isNaN(ts) && (oldestTimestampMs === null || ts < oldestTimestampMs)) {
+          oldestTimestampMs = ts;
+        }
+      }
+      if (parsed.type === "ingested_raw" && typeof parsed.rawId === "string") {
+        ingestedRaws.push({
+          rawId: parsed.rawId,
+          rawPath: typeof parsed.rawPath === "string" ? parsed.rawPath : undefined,
+          scope: String(parsed.scope ?? "personal"),
+          title: String(parsed.title ?? ""),
+        });
+      } else if (parsed.type === "hook_event") {
+        hookEvents.push(
+          parsed as ParsedInboxFile["hookEvents"][number],
+        );
+      }
+    } catch {
+      // Skip malformed inbox line
+    }
+  }
+
+  if (ingestedRaws.length === 0 && hookEvents.length === 0) {
+    return null;
+  }
+
+  const harness =
+    hookEvents.length > 0
+      ? (hookEvents[0]!.harness ?? "generic").trim().toLowerCase() || "generic"
+      : "ingest";
+
+  return {
+    path: filePath,
+    harness,
+    oldestTimestampMs,
+    ingestedRaws,
+    hookEvents,
+  };
+}
+
+/**
+ * Inspect pending unconsolidated inbox files grouped by source harness.
+ */
+export async function countPendingInboxByHarness(
+  store: ZhiStore,
+): Promise<Record<string, PendingInboxSummary>> {
+  const inboxFiles = (await store.storage.list("staging/inbox")).filter((f) =>
+    f.path.endsWith(".jsonl"),
+  );
+  const summary: Record<string, PendingInboxSummary> = {};
+
+  for (const file of inboxFiles) {
+    const parsed = await parseInboxFile(store, file.path);
+    if (!parsed) continue;
+    const entry = summary[parsed.harness] ?? {
+      count: 0,
+      oldestTimestampMs: null,
+    };
+    entry.count++;
+    if (
+      parsed.oldestTimestampMs !== null &&
+      (entry.oldestTimestampMs === null ||
+        parsed.oldestTimestampMs < entry.oldestTimestampMs)
+    ) {
+      entry.oldestTimestampMs = parsed.oldestTimestampMs;
+    }
+    summary[parsed.harness] = entry;
+  }
+
+  return summary;
 }
 
 const MAX_WIKI_WRITES_PER_RUN = 15;
@@ -680,12 +815,561 @@ Rules:
 
 Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days" }]}.`;
 
+interface BucketMaterialized {
+  inboxPaths: string[];
+  archivedRawIds: string[];
+  validRawSet: Set<string>;
+  rawToSessionKey: Map<string, string>;
+  rawSummariesForPrompt: string[];
+}
+
+async function materializeInboxBucket(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  bucketFiles: ParsedInboxFile[],
+  options: {
+    embedder?: EmbeddingProvider | undefined;
+    now: Date;
+  },
+): Promise<BucketMaterialized> {
+  const archivedRawIds: string[] = [];
+  const validRawSet = new Set<string>();
+  const rawToSessionKey = new Map<string, string>();
+  const rawSummariesForPrompt: string[] = [];
+
+  for (const parsed of bucketFiles) {
+    for (const ing of parsed.ingestedRaws) {
+      const rawSnap = ing.rawPath ? await store.storage.read(ing.rawPath) : null;
+      const rawKey = `raw:${ing.rawId}`;
+      validRawSet.add(rawKey);
+      rawToSessionKey.set(rawKey, `ingest:${ing.rawId}`);
+      archivedRawIds.push(ing.rawId);
+      rawSummariesForPrompt.push(
+        `[${rawKey}] scope=${ing.scope} title=${ing.title}\n${rawSnap?.content.slice(0, 4000) ?? ""}`,
+      );
+    }
+
+    if (parsed.hookEvents.length > 0) {
+      const scope = parsed.hookEvents[0]!.scope;
+      const harness = parsed.hookEvents[0]!.harness ?? parsed.harness;
+      const sessionId =
+        parsed.hookEvents[0]!.sessionId ?? path.basename(parsed.path);
+      const transcript = parsed.hookEvents
+        .map((e) => `[${e.role ?? "event"} @ ${e.timestamp ?? ""}] ${e.text ?? ""}`)
+        .join("\n\n");
+      const archived = await ingestSource(
+        store,
+        index,
+        {
+          kind: "text",
+          title: `Session ${harness}/${sessionId}`,
+          content: transcript,
+          scope,
+          sourceChannel: `${harness}-session`,
+          sourceRef: sessionId,
+        },
+        {
+          embedder: options.embedder,
+          queueForConsolidation: false,
+          now: options.now,
+        },
+      );
+      const rawKey = `raw:${archived.rawId}`;
+      validRawSet.add(rawKey);
+      rawToSessionKey.set(rawKey, `${harness}:${sessionId}`);
+      archivedRawIds.push(archived.rawId);
+      rawSummariesForPrompt.push(
+        `[${rawKey}] scope=${scope}\n${transcript.slice(0, 6000)}`,
+      );
+    }
+  }
+
+  return {
+    inboxPaths: bucketFiles.map((f) => f.path),
+    archivedRawIds,
+    validRawSet,
+    rawToSessionKey,
+    rawSummariesForPrompt,
+  };
+}
+
+async function buildConsolidationUserPrompt(
+  store: ZhiStore,
+  rawSummariesForPrompt: string[],
+): Promise<{ userPrompt: string; existingCandidatesCount: number }> {
+  const existingCandidates = await loadProfileCandidates(store);
+  const candidateContext =
+    existingCandidates.length > 0
+      ? `\n\nExisting pending profile candidates (reuse exact title if a new observation matches one of these):\n${existingCandidates
+          .map(
+            (c) =>
+              `- [${c.kind}] title="${c.title}" (count=${c.evidence_count}): ${c.statement}`,
+          )
+          .join("\n")}\n\n`
+      : "";
+  return {
+    userPrompt: `${candidateContext}${rawSummariesForPrompt.join("\n\n---\n\n")}`,
+    existingCandidatesCount: existingCandidates.length,
+  };
+}
+
+interface ApplyPayloadResult {
+  writtenPaths: string[];
+  conflictPaths: string[];
+  autoPromotedPreferences: string[];
+  candidateRecorded: number;
+  rejectedUnprovenanced: number;
+}
+
+async function applyExtractedPayload(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  payload: ConsolidationExtractionPayload,
+  context: {
+    validRawSet: Set<string>;
+    rawToSessionKey: Map<string, string>;
+    promoteCount: number;
+    embedder?: EmbeddingProvider | undefined;
+    now: Date;
+  },
+): Promise<ApplyPayloadResult> {
+  const now = context.now;
+  const nowIso = now.toISOString();
+  const writtenPaths: string[] = [];
+  const conflictPaths: string[] = [];
+  const autoPromotedPreferences: string[] = [];
+  let candidateRecorded = 0;
+  let rejectedUnprovenanced = 0;
+  let wikiWriteCount = 0;
+
+  // Write daily summary into working/daily/YYYY-MM-DD.md when present
+  if (payload.daily_summary && payload.daily_summary.trim()) {
+    const day = nowIso.slice(0, 10);
+    const dailyPath = `working/daily/${day}.md`;
+    const existingDaily = await store.storage.read(dailyPath);
+    const dailySources = Array.from(context.validRawSet);
+    let dailyDoc: ZhiDocument;
+    if (existingDaily) {
+      const parsedDaily = parseMarkdownDocument(existingDaily.content);
+      dailyDoc = {
+        frontmatter: {
+          ...parsedDaily.frontmatter,
+          sources: Array.from(
+            new Set([...parsedDaily.frontmatter.sources, ...dailySources]),
+          ),
+          updated_at: nowIso,
+        },
+        body: `${parsedDaily.body.trimEnd()}\n\n## Update (${nowIso.slice(11, 16)} UTC)\n\n${payload.daily_summary.trim()}`,
+      };
+    } else {
+      dailyDoc = {
+        frontmatter: {
+          id: generateUlid(now.getTime()),
+          uri: `zhi://working/daily/${day}`,
+          scope: "personal",
+          kind: "daily",
+          status: "active",
+          pinned: false,
+          ttl_days: null,
+          supersedes: [],
+          superseded_by: null,
+          sources: dailySources,
+          entities: [],
+          created_at: nowIso,
+          updated_at: nowIso,
+          last_ai_hash: null,
+        },
+        body: `# Daily Summary (${day})\n\n${payload.daily_summary.trim()}`,
+      };
+    }
+    const dailyRes = await writeDocumentAsAi(store.storage, dailyPath, dailyDoc, now);
+    if (dailyRes.outcome === "written") {
+      writtenPaths.push(dailyRes.path);
+      if (index) await index.upsertFile(store, dailyRes.path, context.embedder);
+    } else {
+      conflictPaths.push(dailyRes.conflictPath);
+    }
+  }
+
+  for (const item of payload.items ?? []) {
+    // Programmatic provenance gate (Constitution Rule 6: anti-self-conditioning)
+    const verifiedSources = (item.sources ?? []).filter((s) =>
+      context.validRawSet.has(s),
+    );
+    if (verifiedSources.length === 0) {
+      rejectedUnprovenanced++;
+      continue;
+    }
+
+    // Two-stage silent auto-promotion for implicit preferences / interests / principles
+    if (
+      item.kind === "preference" ||
+      item.kind === "interest" ||
+      item.kind === "principle"
+    ) {
+      const sessionKey =
+        context.rawToSessionKey.get(verifiedSources[0]!) ??
+        `batch:${nowIso.slice(0, 10)}`;
+      const obs = await recordProfileCandidate(store, {
+        kind: item.kind as ProfileCandidateKind,
+        title: item.title,
+        statement: item.content.trim(),
+        sessionKey,
+        sources: verifiedSources,
+        promoteCount: context.promoteCount,
+        now,
+      });
+      candidateRecorded++;
+
+      if (
+        obs.promoted &&
+        autoPromotedPreferences.length < MAX_AUTO_PROMOTIONS_PER_RUN
+      ) {
+        const target = targetPathForDoc(
+          "personal",
+          item.kind,
+          slugify(item.title),
+          nowIso,
+        );
+        const existingSnap = await store.storage.read(target.logicalPath);
+        if (existingSnap) {
+          const existing = parseMarkdownDocument(existingSnap.content);
+          const addition = `\n## ${obs.candidate.title} (${nowIso.slice(0, 10)})\n\n${obs.candidate.statement}\n<!-- auto-promoted, sources: ${obs.candidate.sources.join(", ")} -->`;
+          const updatedProfile: ZhiDocument = {
+            frontmatter: {
+              ...existing.frontmatter,
+              sources: Array.from(
+                new Set([
+                  ...existing.frontmatter.sources,
+                  ...obs.candidate.sources,
+                ]),
+              ),
+              updated_at: nowIso,
+            },
+            body: `${existing.body.trimEnd()}\n${addition}`,
+          };
+          const res = await writeDocumentAsAi(
+            store.storage,
+            target.logicalPath,
+            updatedProfile,
+            now,
+          );
+          if (res.outcome === "written") {
+            writtenPaths.push(res.path);
+            autoPromotedPreferences.push(obs.candidate.title);
+            if (index) await index.upsertFile(store, res.path, context.embedder);
+          } else {
+            conflictPaths.push(res.conflictPath);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (wikiWriteCount >= MAX_WIKI_WRITES_PER_RUN) {
+      continue;
+    }
+
+    const safeScope = normalizeExtractedScope(item.scope, "personal");
+    const slug = slugify(item.title);
+    const target = targetPathForDoc(safeScope, item.kind, slug, nowIso);
+    const newId = generateUlid(now.getTime());
+
+    const doc: ZhiDocument = {
+      frontmatter: {
+        id: newId,
+        uri: target.uri,
+        scope: safeScope,
+        kind: item.kind,
+        status: "active",
+        pinned: false,
+        ttl_days: item.ttl_days ?? (item.kind === "active" ? 14 : null),
+        supersedes: item.supersedes ?? [],
+        superseded_by: null,
+        sources: verifiedSources,
+        entities: item.entities ?? [],
+        created_at: nowIso,
+        updated_at: nowIso,
+        last_ai_hash: null,
+      },
+      body: `# ${item.title}\n\n${item.content.trim()}`,
+    };
+
+    try {
+      const res = await writeDocumentAsAi(
+        store.storage,
+        target.logicalPath,
+        doc,
+        now,
+      );
+      if (res.outcome === "written") {
+        wikiWriteCount++;
+        writtenPaths.push(res.path);
+        if (item.supersedes && item.supersedes.length > 0) {
+          await markSuperseded(
+            store,
+            index,
+            item.supersedes,
+            newId,
+            nowIso,
+            context.embedder,
+          );
+        }
+        if (index) {
+          await index.upsertFile(store, res.path, context.embedder);
+        }
+      } else {
+        conflictPaths.push(res.conflictPath);
+      }
+    } catch {
+      // Skip malformed extracted item without aborting the batch
+    }
+  }
+
+  return {
+    writtenPaths,
+    conflictPaths,
+    autoPromotedPreferences,
+    candidateRecorded,
+    rejectedUnprovenanced,
+  };
+}
+
+/**
+ * Step 1 of in-host consolidation (Spec 02 §4.2):
+ * Export a single harness's pending inbox sessions with pre-archived raw:<id> references,
+ * pending profile candidates, and output JSON schema so the host agent (e.g. Antigravity)
+ * can extract structured JSON using its own model without cross-provider data leakage.
+ */
+export async function prepareConsolidation(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  options: {
+    harness: string;
+    embedder?: EmbeddingProvider | undefined;
+    now?: Date | undefined;
+  },
+): Promise<PreparedConsolidationBundle> {
+  const now = options.now ?? new Date();
+  const targetHarness = options.harness.trim().toLowerCase();
+  const inboxFiles = (await store.storage.list("staging/inbox")).filter((f) =>
+    f.path.endsWith(".jsonl"),
+  );
+
+  const matched: ParsedInboxFile[] = [];
+  for (const file of inboxFiles) {
+    const parsed = await parseInboxFile(store, file.path);
+    if (parsed && parsed.harness === targetHarness) {
+      matched.push(parsed);
+    }
+  }
+
+  if (matched.length === 0) {
+    return {
+      harness: targetHarness,
+      inboxFiles: [],
+      rawIds: [],
+      rawToSessionKey: {},
+      existingCandidatesCount: 0,
+      systemPrompt: CONSOLIDATE_SYSTEM_PROMPT,
+      userPrompt: "",
+      jsonSchema: CONSOLIDATION_JSON_SCHEMA,
+      preparedAt: now.toISOString(),
+    };
+  }
+
+  const materialized = await materializeInboxBucket(store, index, matched, {
+    embedder: options.embedder,
+    now,
+  });
+  const { userPrompt, existingCandidatesCount } =
+    await buildConsolidationUserPrompt(store, materialized.rawSummariesForPrompt);
+
+  const rawToSessionObj: Record<string, string> = {};
+  for (const [k, v] of materialized.rawToSessionKey.entries()) {
+    rawToSessionObj[k] = v;
+  }
+
+  const bundle: PreparedConsolidationBundle = {
+    harness: targetHarness,
+    inboxFiles: materialized.inboxPaths,
+    rawIds: materialized.archivedRawIds,
+    rawToSessionKey: rawToSessionObj,
+    existingCandidatesCount,
+    systemPrompt: CONSOLIDATE_SYSTEM_PROMPT,
+    userPrompt,
+    jsonSchema: CONSOLIDATION_JSON_SCHEMA,
+    preparedAt: now.toISOString(),
+  };
+
+  await store.storage.write(
+    `staging/prepared/${targetHarness}.json`,
+    JSON.stringify(
+      {
+        harness: bundle.harness,
+        inboxFiles: bundle.inboxFiles,
+        rawIds: bundle.rawIds,
+        rawToSessionKey: bundle.rawToSessionKey,
+        preparedAt: bundle.preparedAt,
+      },
+      null,
+      2,
+    ),
+  );
+
+  return bundle;
+}
+
+/**
+ * Step 2 of in-host consolidation (Spec 02 §4.2):
+ * Validate and apply extraction JSON produced inside the host harness itself,
+ * running the exact same provenance gate, two-stage preference promotion,
+ * Human-Wins conflict guard, and inbox cleanup as unattended consolidation.
+ */
+export async function applyConsolidation(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  payload: ConsolidationExtractionPayload,
+  options: {
+    harness: string;
+    embedder?: EmbeddingProvider | undefined;
+    now?: Date | undefined;
+  },
+): Promise<ConsolidateReport> {
+  const now = options.now ?? new Date();
+  const nowIso = now.toISOString();
+  const targetHarness = options.harness.trim().toLowerCase();
+  const config = await store.getConfig();
+
+  const lock = await store.storage.acquireLock("consolidate", 120_000);
+  if (!lock) {
+    return {
+      mode: "daily",
+      processedInboxFiles: 0,
+      archivedRawIds: [],
+      writtenPaths: [],
+      conflictPaths: [],
+      candidateRecorded: 0,
+      autoPromotedPreferences: [],
+      prunedCandidates: 0,
+      rejectedUnprovenanced: 0,
+      retiredExpired: [],
+      processedHarnesses: [],
+      deferredHarnesses: {},
+      failedHarnesses: {},
+      skippedReason: "lock_busy",
+    };
+  }
+
+  try {
+    const manifestPath = `staging/prepared/${targetHarness}.json`;
+    let manifest: {
+      inboxFiles: string[];
+      rawIds: string[];
+      rawToSessionKey: Record<string, string>;
+    } | null = null;
+
+    const snap = await store.storage.read(manifestPath);
+    if (snap) {
+      try {
+        manifest = JSON.parse(snap.content) as {
+          inboxFiles: string[];
+          rawIds: string[];
+          rawToSessionKey: Record<string, string>;
+        };
+      } catch {
+        manifest = null;
+      }
+    }
+
+    if (!manifest) {
+      const prepared = await prepareConsolidation(store, index, {
+        harness: targetHarness,
+        embedder: options.embedder,
+        now,
+      });
+      manifest = {
+        inboxFiles: prepared.inboxFiles,
+        rawIds: prepared.rawIds,
+        rawToSessionKey: prepared.rawToSessionKey,
+      };
+    }
+
+    const validRawSet = new Set(manifest.rawIds.map((id) => `raw:${id}`));
+    const rawToSessionKey = new Map(Object.entries(manifest.rawToSessionKey));
+
+    const applied = await applyExtractedPayload(store, index, payload, {
+      validRawSet,
+      rawToSessionKey,
+      promoteCount: config.loop.preference_auto_promote_count,
+      embedder: options.embedder,
+      now,
+    });
+
+    for (const filePath of manifest.inboxFiles) {
+      await store.storage.delete(filePath);
+    }
+    await store.storage.delete(manifestPath);
+
+    if (applied.writtenPaths.some((p) => p.startsWith("wiki/"))) {
+      await refreshWikiIndexes(store, index, now);
+    }
+
+    await appendWikiLog(
+      store,
+      `consolidate:in-host:${targetHarness}`,
+      [
+        `Applied in-host consolidation for ${targetHarness}: ${manifest.inboxFiles.length} inbox file(s), ${manifest.rawIds.length} raw source(s).`,
+        ...applied.writtenPaths.map((p) => `Updated ${p}`),
+        ...applied.autoPromotedPreferences.map((t) => `Auto-promoted preference: ${t}`),
+        ...applied.conflictPaths.map((p) => `Conflict preserved -> ${p}`),
+      ],
+      nowIso,
+    );
+
+    if (await store.isInitialized()) {
+      await store.updateState((s) => ({
+        ...s,
+        last_consolidate_at: nowIso,
+      }));
+    }
+
+    await recordAudit(store, {
+      action: "consolidate",
+      harness: targetHarness,
+      summary: `mode=in-host written=${applied.writtenPaths.length} promoted=${applied.autoPromotedPreferences.length} conflicts=${applied.conflictPaths.length}`,
+      refs: manifest.rawIds.map((id) => `raw:${id}`),
+      timestamp: nowIso,
+    });
+
+    return {
+      mode: "daily",
+      processedInboxFiles: manifest.inboxFiles.length,
+      archivedRawIds: manifest.rawIds,
+      writtenPaths: applied.writtenPaths,
+      conflictPaths: applied.conflictPaths,
+      candidateRecorded: applied.candidateRecorded,
+      autoPromotedPreferences: applied.autoPromotedPreferences,
+      prunedCandidates: 0,
+      rejectedUnprovenanced: applied.rejectedUnprovenanced,
+      retiredExpired: [],
+      processedHarnesses: manifest.inboxFiles.length > 0 ? [targetHarness] : [],
+      deferredHarnesses: {},
+      failedHarnesses: {},
+    };
+  } finally {
+    await lock.release();
+  }
+}
+
 export async function consolidate(
   store: ZhiStore,
   index: ZhiIndex | null,
   options?: {
     mode?: "default" | "daily" | "weekly" | undefined;
+    harness?: string | undefined;
     llm?: LlmClient | undefined;
+    llmResolver?: HarnessLlmResolver | undefined;
     embedder?: EmbeddingProvider | undefined;
     now?: Date | undefined;
   },
@@ -694,6 +1378,7 @@ export async function consolidate(
   const now = options?.now ?? new Date();
   const nowIso = now.toISOString();
   const config = await store.getConfig();
+  const filterHarness = options?.harness?.trim().toLowerCase();
 
   const lock = await store.storage.acquireLock("consolidate", 120_000);
   if (!lock) {
@@ -708,6 +1393,9 @@ export async function consolidate(
       prunedCandidates: 0,
       rejectedUnprovenanced: 0,
       retiredExpired: [],
+      processedHarnesses: [],
+      deferredHarnesses: {},
+      failedHarnesses: {},
       skippedReason: "lock_busy",
     };
   }
@@ -717,292 +1405,112 @@ export async function consolidate(
       f.path.endsWith(".jsonl"),
     );
 
-    const archivedRawIds: string[] = [];
-    const validRawSet = new Set<string>();
-    const rawToSessionKey = new Map<string, string>();
-    const rawSummariesForPrompt: string[] = [];
+    // Group inbox files strictly by source harness (Spec 02 §4.1)
+    const buckets = new Map<string, ParsedInboxFile[]>();
+    const emptyFilesToDelete: string[] = [];
 
     for (const file of inboxFiles) {
-      const snap = await store.storage.read(file.path);
-      if (!snap) continue;
-      const lines = snap.content
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const hookEvents: Array<{
-        scope: ScopeRef;
-        harness?: string;
-        sessionId?: string;
-        role?: string;
-        text?: string;
-        timestamp?: string;
-      }> = [];
-
-      for (const line of lines) {
-        try {
-          const parsed = JSON.parse(line) as Record<string, unknown>;
-          if (parsed.type === "ingested_raw" && typeof parsed.rawId === "string") {
-            const rawSnap =
-              typeof parsed.rawPath === "string"
-                ? await store.storage.read(parsed.rawPath)
-                : null;
-            const rawKey = `raw:${parsed.rawId}`;
-            validRawSet.add(rawKey);
-            rawToSessionKey.set(rawKey, `ingest:${parsed.rawId}`);
-            archivedRawIds.push(parsed.rawId);
-            rawSummariesForPrompt.push(
-              `[${rawKey}] scope=${String(parsed.scope)} title=${String(parsed.title ?? "")}\n${rawSnap?.content.slice(0, 4000) ?? ""}`,
-            );
-          } else if (parsed.type === "hook_event") {
-            hookEvents.push(
-              parsed as {
-                scope: ScopeRef;
-                harness?: string;
-                sessionId?: string;
-                role?: string;
-                text?: string;
-                timestamp?: string;
-              },
-            );
-          }
-        } catch {
-          // Skip malformed inbox line
-        }
+      const parsed = await parseInboxFile(store, file.path);
+      if (!parsed) {
+        if (!filterHarness) emptyFilesToDelete.push(file.path);
+        continue;
       }
-
-      if (hookEvents.length > 0) {
-        const scope = hookEvents[0]!.scope;
-        const harness = hookEvents[0]!.harness ?? "agent";
-        const sessionId = hookEvents[0]!.sessionId ?? path.basename(file.path);
-        const transcript = hookEvents
-          .map((e) => `[${e.role ?? "event"} @ ${e.timestamp ?? ""}] ${e.text ?? ""}`)
-          .join("\n\n");
-        const archived = await ingestSource(
-          store,
-          index,
-          {
-            kind: "text",
-            title: `Session ${harness}/${sessionId}`,
-            content: transcript,
-            scope,
-            sourceChannel: `${harness}-session`,
-            sourceRef: sessionId,
-          },
-          {
-            embedder: options?.embedder,
-            queueForConsolidation: false,
-            now,
-          },
-        );
-        const rawKey = `raw:${archived.rawId}`;
-        validRawSet.add(rawKey);
-        rawToSessionKey.set(rawKey, `${harness}:${sessionId}`);
-        archivedRawIds.push(archived.rawId);
-        rawSummariesForPrompt.push(
-          `[${rawKey}] scope=${scope}\n${transcript.slice(0, 6000)}`,
-        );
+      if (filterHarness && parsed.harness !== filterHarness) {
+        continue;
       }
+      if (!buckets.has(parsed.harness)) buckets.set(parsed.harness, []);
+      buckets.get(parsed.harness)!.push(parsed);
     }
 
+    const archivedRawIds: string[] = [];
     const writtenPaths: string[] = [];
     const conflictPaths: string[] = [];
     const autoPromotedPreferences: string[] = [];
+    const processedHarnesses: string[] = [];
+    const deferredHarnesses: Record<string, number> = {};
+    const failedHarnesses: Record<string, string> = {};
+    let processedInboxFiles = 0;
     let candidateRecorded = 0;
     let rejectedUnprovenanced = 0;
-    let wikiWriteCount = 0;
 
-    if (rawSummariesForPrompt.length > 0 && options?.llm) {
-      const existingCandidates = await loadProfileCandidates(store);
-      const candidateContext =
-        existingCandidates.length > 0
-          ? `\n\nExisting pending profile candidates (reuse exact title if a new observation matches one of these):\n${existingCandidates
-              .map(
-                (c) =>
-                  `- [${c.kind}] title="${c.title}" (count=${c.evidence_count}): ${c.statement}`,
-              )
-              .join("\n")}\n\n`
-          : "";
+    // Resolve LLM per bucket: direct `options.llm` overrides all buckets (useful in tests / BYOK),
+    // otherwise `options.llmResolver` enforces strict source-affinity routing.
+    const resolveBucket = (harnessName: string) => {
+      if (options?.llm) {
+        return { mode: "llm" as const, client: options.llm, runner: "custom" };
+      }
+      if (options?.llmResolver) {
+        return options.llmResolver(harnessName);
+      }
+      return { mode: "none" as const, reason: "no_llm" };
+    };
 
-      const payload = await options.llm.completeJson<ConsolidationExtractionPayload>(
-        CONSOLIDATE_SYSTEM_PROMPT,
-        `${candidateContext}${rawSummariesForPrompt.join("\n\n---\n\n")}`,
-      );
+    for (const [bucketHarness, bucketFiles] of buckets.entries()) {
+      const resolution = resolveBucket(bucketHarness);
 
-      // Write daily summary into working/daily/YYYY-MM-DD.md when present
-      if (payload.daily_summary && payload.daily_summary.trim()) {
-        const day = nowIso.slice(0, 10);
-        const dailyPath = `working/daily/${day}.md`;
-        const existingDaily = await store.storage.read(dailyPath);
-        const dailySources = Array.from(validRawSet);
-        let dailyDoc: ZhiDocument;
-        if (existingDaily) {
-          const parsedDaily = parseMarkdownDocument(existingDaily.content);
-          dailyDoc = {
-            frontmatter: {
-              ...parsedDaily.frontmatter,
-              sources: Array.from(
-                new Set([...parsedDaily.frontmatter.sources, ...dailySources]),
-              ),
-              updated_at: nowIso,
-            },
-            body: `${parsedDaily.body.trimEnd()}\n\n## Update (${nowIso.slice(11, 16)} UTC)\n\n${payload.daily_summary.trim()}`,
-          };
-        } else {
-          dailyDoc = {
-            frontmatter: {
-              id: generateUlid(now.getTime()),
-              uri: `zhi://working/daily/${day}`,
-              scope: "personal",
-              kind: "daily",
-              status: "active",
-              pinned: false,
-              ttl_days: null,
-              supersedes: [],
-              superseded_by: null,
-              sources: dailySources,
-              entities: [],
-              created_at: nowIso,
-              updated_at: nowIso,
-              last_ai_hash: null,
-            },
-            body: `# Daily Summary (${day})\n\n${payload.daily_summary.trim()}`,
-          };
-        }
-        const dailyRes = await writeDocumentAsAi(store.storage, dailyPath, dailyDoc, now);
-        if (dailyRes.outcome === "written") {
-          writtenPaths.push(dailyRes.path);
-          if (index) await index.upsertFile(store, dailyRes.path, options?.embedder);
-        } else {
-          conflictPaths.push(dailyRes.conflictPath);
-        }
+      // In-host harnesses (e.g. antigravity) are never sent to another provider's CLI
+      if (resolution.mode === "in-host") {
+        deferredHarnesses[bucketHarness] = bucketFiles.length;
+        continue;
       }
 
-      for (const item of payload.items ?? []) {
-        // Programmatic provenance gate (Constitution Rule 6: anti-self-conditioning)
-        const verifiedSources = (item.sources ?? []).filter((s) =>
-          validRawSet.has(s),
-        );
-        if (verifiedSources.length === 0) {
-          rejectedUnprovenanced++;
-          continue;
-        }
+      const materialized = await materializeInboxBucket(store, index, bucketFiles, {
+        embedder: options?.embedder,
+        now,
+      });
 
-        // Two-stage silent auto-promotion for implicit preferences / interests / principles
-        if (
-          item.kind === "preference" ||
-          item.kind === "interest" ||
-          item.kind === "principle"
-        ) {
-          const sessionKey =
-            rawToSessionKey.get(verifiedSources[0]!) ??
-            `batch:${nowIso.slice(0, 10)}`;
-          const obs = await recordProfileCandidate(store, {
-            kind: item.kind as ProfileCandidateKind,
-            title: item.title,
-            statement: item.content.trim(),
-            sessionKey,
-            sources: verifiedSources,
+      if (resolution.mode === "llm" && materialized.rawSummariesForPrompt.length > 0) {
+        try {
+          const { userPrompt } = await buildConsolidationUserPrompt(
+            store,
+            materialized.rawSummariesForPrompt,
+          );
+          const payload =
+            await resolution.client.completeJson<ConsolidationExtractionPayload>(
+              CONSOLIDATE_SYSTEM_PROMPT,
+              userPrompt,
+            );
+          const applied = await applyExtractedPayload(store, index, payload, {
+            validRawSet: materialized.validRawSet,
+            rawToSessionKey: materialized.rawToSessionKey,
             promoteCount: config.loop.preference_auto_promote_count,
+            embedder: options?.embedder,
             now,
           });
-          candidateRecorded++;
 
-          if (
-            obs.promoted &&
-            autoPromotedPreferences.length < MAX_AUTO_PROMOTIONS_PER_RUN
-          ) {
-            const target = targetPathForDoc("personal", item.kind, slugify(item.title), nowIso);
-            const existingSnap = await store.storage.read(target.logicalPath);
-            if (existingSnap) {
-              const existing = parseMarkdownDocument(existingSnap.content);
-              const addition = `\n## ${obs.candidate.title} (${nowIso.slice(0, 10)})\n\n${obs.candidate.statement}\n<!-- auto-promoted, sources: ${obs.candidate.sources.join(", ")} -->`;
-              const updatedProfile: ZhiDocument = {
-                frontmatter: {
-                  ...existing.frontmatter,
-                  sources: Array.from(
-                    new Set([...existing.frontmatter.sources, ...obs.candidate.sources]),
-                  ),
-                  updated_at: nowIso,
-                },
-                body: `${existing.body.trimEnd()}\n${addition}`,
-              };
-              const res = await writeDocumentAsAi(
-                store.storage,
-                target.logicalPath,
-                updatedProfile,
-                now,
-              );
-              if (res.outcome === "written") {
-                writtenPaths.push(res.path);
-                autoPromotedPreferences.push(obs.candidate.title);
-                if (index) await index.upsertFile(store, res.path, options?.embedder);
-              } else {
-                conflictPaths.push(res.conflictPath);
-              }
-            }
+          archivedRawIds.push(...materialized.archivedRawIds);
+          writtenPaths.push(...applied.writtenPaths);
+          conflictPaths.push(...applied.conflictPaths);
+          autoPromotedPreferences.push(...applied.autoPromotedPreferences);
+          candidateRecorded += applied.candidateRecorded;
+          rejectedUnprovenanced += applied.rejectedUnprovenanced;
+          processedInboxFiles += bucketFiles.length;
+          processedHarnesses.push(bucketHarness);
+
+          // Delete ONLY this bucket's inbox files after successful extraction
+          for (const filePath of materialized.inboxPaths) {
+            await store.storage.delete(filePath);
           }
-          continue;
+        } catch (err) {
+          // Isolate failure to this harness bucket: preserve its inbox files for retry
+          failedHarnesses[bucketHarness] = (err as Error).message;
         }
+        continue;
+      }
 
-        if (wikiWriteCount >= MAX_WIKI_WRITES_PER_RUN) {
-          continue;
-        }
-
-        const safeScope = normalizeExtractedScope(item.scope, "personal");
-        const slug = slugify(item.title);
-        const target = targetPathForDoc(safeScope, item.kind, slug, nowIso);
-        const newId = generateUlid(now.getTime());
-
-        const doc: ZhiDocument = {
-          frontmatter: {
-            id: newId,
-            uri: target.uri,
-            scope: safeScope,
-            kind: item.kind,
-            status: "active",
-            pinned: false,
-            ttl_days: item.ttl_days ?? (item.kind === "active" ? 14 : null),
-            supersedes: item.supersedes ?? [],
-            superseded_by: null,
-            sources: verifiedSources,
-            entities: item.entities ?? [],
-            created_at: nowIso,
-            updated_at: nowIso,
-            last_ai_hash: null,
-          },
-          body: `# ${item.title}\n\n${item.content.trim()}`,
-        };
-
-        try {
-          const res = await writeDocumentAsAi(
-            store.storage,
-            target.logicalPath,
-            doc,
-            now,
-          );
-          if (res.outcome === "written") {
-            wikiWriteCount++;
-            writtenPaths.push(res.path);
-            if (item.supersedes && item.supersedes.length > 0) {
-              await markSuperseded(
-                store,
-                index,
-                item.supersedes,
-                newId,
-                nowIso,
-                options?.embedder,
-              );
-            }
-            if (index) {
-              await index.upsertFile(store, res.path, options?.embedder);
-            }
-          } else {
-            conflictPaths.push(res.conflictPath);
-          }
-        } catch {
-          // Skip malformed extracted item without aborting the batch
+      // No LLM mode: archive raw transcripts/vectors and clear non-ingest hook files
+      archivedRawIds.push(...materialized.archivedRawIds);
+      processedInboxFiles += bucketFiles.length;
+      processedHarnesses.push(bucketHarness);
+      for (const filePath of materialized.inboxPaths) {
+        if (!filePath.includes("ingest-")) {
+          await store.storage.delete(filePath);
         }
       }
+    }
+
+    for (const emptyPath of emptyFilesToDelete) {
+      await store.storage.delete(emptyPath);
     }
 
     // TTL decay sweep: retire expired, non-pinned documents (Constitution Rule 10)
@@ -1048,7 +1556,7 @@ export async function consolidate(
       }
     }
 
-    // Weekly housekeeping: prune stale single-observation candidates & rotate oversized wiki/log.md
+    // Weekly/daily housekeeping: prune stale single-observation candidates & rotate oversized wiki/log.md
     let prunedCandidates = 0;
     let rotatedLogPath: string | undefined;
     if (mode === "weekly" || mode === "daily") {
@@ -1076,26 +1584,28 @@ export async function consolidate(
       }
     }
 
-    // Clear processed inbox files after archiving/processing completed
-    if (options?.llm || inboxFiles.every((f) => !f.path.includes("ingest-"))) {
-      for (const file of inboxFiles) {
-        await store.storage.delete(file.path);
-      }
-    }
-
     if (writtenPaths.some((p) => p.startsWith("wiki/"))) {
       await refreshWikiIndexes(store, index, now);
     }
+
+    const deferredNotes = Object.entries(deferredHarnesses).map(
+      ([h, count]) => `Deferred ${h} (${count} inbox file(s) awaiting in-host consolidation)`,
+    );
+    const failedNotes = Object.entries(failedHarnesses).map(
+      ([h, msg]) => `Failed ${h} bucket (preserved inbox for retry): ${msg}`,
+    );
 
     await appendWikiLog(
       store,
       mode === "default" ? "consolidate" : `consolidate:${mode}`,
       [
-        `Processed ${inboxFiles.length} inbox file(s), archived ${archivedRawIds.length} raw source(s).`,
+        `Processed ${processedInboxFiles} inbox file(s) across [${processedHarnesses.join(", ") || "none"}], archived ${archivedRawIds.length} raw source(s).`,
         ...writtenPaths.map((p) => `Updated ${p}`),
         ...autoPromotedPreferences.map((t) => `Auto-promoted preference: ${t}`),
         ...conflictPaths.map((p) => `Conflict preserved -> ${p}`),
         ...retiredExpired.map((p) => `Retired expired ${p}`),
+        ...deferredNotes,
+        ...failedNotes,
         ...(rotatedLogPath ? [`Rotated wiki/log.md -> ${rotatedLogPath}`] : []),
       ],
       nowIso,
@@ -1110,14 +1620,15 @@ export async function consolidate(
 
     await recordAudit(store, {
       action: "consolidate",
-      summary: `mode=${mode} written=${writtenPaths.length} promoted=${autoPromotedPreferences.length} conflicts=${conflictPaths.length} retired=${retiredExpired.length}`,
+      harness: filterHarness,
+      summary: `mode=${mode} processed=${processedInboxFiles} written=${writtenPaths.length} promoted=${autoPromotedPreferences.length} deferred=${Object.keys(deferredHarnesses).length} failed=${Object.keys(failedHarnesses).length} retired=${retiredExpired.length}`,
       refs: [...archivedRawIds.map((id) => `raw:${id}`)],
       timestamp: nowIso,
     });
 
     return {
       mode,
-      processedInboxFiles: inboxFiles.length,
+      processedInboxFiles,
       archivedRawIds,
       writtenPaths,
       conflictPaths,
@@ -1127,6 +1638,9 @@ export async function consolidate(
       rotatedLogPath,
       rejectedUnprovenanced,
       retiredExpired,
+      processedHarnesses,
+      deferredHarnesses,
+      failedHarnesses,
     };
   } finally {
     await lock.release();

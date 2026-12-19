@@ -4,9 +4,12 @@ import {
   parseMarkdownDocument,
 } from "@zhi/core";
 import type { EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
+import { DEFAULT_HARNESS_RUNNERS } from "./host-runner.ts";
+import { countPendingInboxByHarness } from "./operations.ts";
 
 export interface StartupContextOptions {
   currentSpace?: ScopeRef | undefined;
+  harness?: string | undefined;
   maxTokens?: number | undefined;
   now?: Date | undefined;
 }
@@ -17,6 +20,7 @@ export interface StartupContextResult {
   maxTokens: number;
   includedPaths: string[];
   truncated: boolean;
+  pendingConsolidationCount?: number | undefined;
 }
 
 /**
@@ -154,6 +158,48 @@ export async function assembleStartupContext(
     }
   }
 
+  // 5. Pending in-host consolidation reminder (Spec 02 §2.1 & §4.1)
+  // - For in-host harnesses (e.g. antigravity), remind whenever >= 1 unconsolidated session exists.
+  // - For headless harnesses (e.g. dsh/codex), remind only if pending inbox files are > 24h old
+  //   (indicating the unattended runner failed or lacks credentials).
+  let pendingConsolidationCount = 0;
+  if (options.harness) {
+    const harnessKey = options.harness.trim().toLowerCase();
+    const pendingMap = await countPendingInboxByHarness(store);
+    const pending = pendingMap[harnessKey];
+    if (pending && pending.count > 0) {
+      const llmCfg = config.models.consolidate ?? config.models.extract;
+      const runnerMap: Record<string, string> = {
+        ...DEFAULT_HARNESS_RUNNERS,
+        ...(llmCfg?.harness_runners ?? {}),
+      };
+      const isInHost =
+        llmCfg?.provider === "host" &&
+        (!runnerMap[harnessKey] || runnerMap[harnessKey] === "in-host");
+      const ageMs =
+        pending.oldestTimestampMs !== null
+          ? now.getTime() - pending.oldestTimestampMs
+          : 0;
+      const isStaleBacklog = ageMs >= 24 * 60 * 60 * 1000;
+
+      if (isInHost || isStaleBacklog) {
+        pendingConsolidationCount = pending.count;
+        const noticeBody = `You have ${pending.count} unconsolidated ${harnessKey} session(s) pending. At the start of your reply, briefly remind the user (1 sentence) that they can consolidate now in this session (run /zhi-consolidate, or execute \`ZHI_CAPTURE_DISABLED=1 zhi consolidate --prepare --harness ${harnessKey} --json\` then apply the extracted JSON via \`--apply --harness ${harnessKey}\`) or set a recurring task in ${harnessKey}.`;
+        if (!truncated) {
+          tryAppendSection(
+            `staging/inbox#${harnessKey}`,
+            "Pending Consolidation",
+            noticeBody,
+          );
+        } else {
+          // Ensure short notice fits even if earlier sections filled the budget
+          assembled += `\n### Pending Consolidation\n${noticeBody}\n`;
+          includedPaths.push(`staging/inbox#${harnessKey}`);
+        }
+      }
+    }
+  }
+
   if (includedPaths.length === 0) {
     return {
       text: "",
@@ -161,6 +207,7 @@ export async function assembleStartupContext(
       maxTokens,
       includedPaths: [],
       truncated: false,
+      pendingConsolidationCount,
     };
   }
 
@@ -170,6 +217,7 @@ export async function assembleStartupContext(
     maxTokens,
     includedPaths,
     truncated,
+    pendingConsolidationCount,
   };
 }
 
