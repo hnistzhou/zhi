@@ -6,9 +6,16 @@ Local-first, cross-agent personal memory and knowledge management engine.
 
 ## Documentation
 
-- **Constitution & Blueprint (L1)**: [docs/CONSTITUTION.md](docs/CONSTITUTION.md)
-- **System Architecture (L2)**: [docs/specs/01-system-architecture.md](docs/specs/01-system-architecture.md)
-- **End-to-End Acceptance Guide**: [docs/E2E-ACCEPTANCE.md](docs/E2E-ACCEPTANCE.md)
+See [docs/README.md](docs/README.md) for the three-tier documentation structure:
+
+- **L1 · Constitution** (rarely changes, highest authority):
+  - [docs/L1-constitution/constitution.md](docs/L1-constitution/constitution.md)
+- **L2 · Global Design** (maintained alongside feature iterations):
+  - [docs/L2-design/product-design.md](docs/L2-design/product-design.md)
+  - [docs/L2-design/system-architecture.md](docs/L2-design/system-architecture.md)
+  - [docs/L2-design/knowledge-loop-and-scheduling.md](docs/L2-design/knowledge-loop-and-scheduling.md)
+- **L3 · Feature Specs** (per-iteration PRDs & acceptance checklists):
+  - [docs/L3-features/](docs/L3-features/) (template: [TEMPLATE.md](docs/L3-features/TEMPLATE.md))
 
 ## Quick Start
 
