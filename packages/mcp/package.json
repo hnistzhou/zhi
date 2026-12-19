@@ -1,0 +1,17 @@
+{
+  "name": "@zhi/mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "zhi-mcp": "./src/bin.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@zhi/core": "workspace:*",
+    "@zhi/index-sqlite": "workspace:*",
+    "@zhi/pipeline": "workspace:*"
+  }
+}

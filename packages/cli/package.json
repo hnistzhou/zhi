@@ -12,6 +12,7 @@
   "dependencies": {
     "@zhi/core": "workspace:*",
     "@zhi/index-sqlite": "workspace:*",
+    "@zhi/mcp": "workspace:*",
     "@zhi/pipeline": "workspace:*"
   }
 }
