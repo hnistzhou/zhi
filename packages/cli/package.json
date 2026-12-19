@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@zhi/core": "workspace:*",
-    "@zhi/index-sqlite": "workspace:*"
+    "@zhi/index-sqlite": "workspace:*",
+    "@zhi/pipeline": "workspace:*"
   }
 }

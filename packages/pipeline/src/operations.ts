@@ -1,0 +1,1030 @@
+import path from "node:path";
+import {
+  type AiWriteResult,
+  type DocumentKind,
+  type ScopeRef,
+  type ZhiDocument,
+  type ZhiStore,
+  extractWikiLinks,
+  generateUlid,
+  parseMarkdownDocument,
+  serializeMarkdownDocument,
+  writeDocumentAsAi,
+  writeDocumentAsHuman,
+} from "@zhi/core";
+import type { EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
+import { ingestSource } from "./importers.ts";
+import type { LlmClient } from "./llm.ts";
+
+export interface AuditEntry {
+  timestamp: string;
+  action: "search" | "remember" | "forget" | "ingest" | "consolidate";
+  harness?: string | undefined;
+  summary: string;
+  refs: string[];
+}
+
+export async function recordAudit(
+  store: ZhiStore,
+  entry: Omit<AuditEntry, "timestamp"> & { timestamp?: string },
+): Promise<void> {
+  const ts = entry.timestamp ?? new Date().toISOString();
+  const day = ts.slice(0, 10);
+  const full: AuditEntry = { ...entry, timestamp: ts };
+  await store.storage
+    .append(`staging/audit/${day}.jsonl`, JSON.stringify(full))
+    .catch(() => {});
+}
+
+export async function readAudit(
+  store: ZhiStore,
+  limit: number = 30,
+): Promise<AuditEntry[]> {
+  const files = await store.storage.list("staging/audit");
+  const sorted = files
+    .filter((f) => f.path.endsWith(".jsonl"))
+    .sort((a, b) => b.path.localeCompare(a.path));
+
+  const entries: AuditEntry[] = [];
+  for (const file of sorted) {
+    const snap = await store.storage.read(file.path);
+    if (!snap) continue;
+    const lines = snap.content
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .reverse();
+    for (const line of lines) {
+      try {
+        entries.push(JSON.parse(line) as AuditEntry);
+        if (entries.length >= limit) return entries;
+      } catch {
+        // Skip malformed audit line
+      }
+    }
+  }
+  return entries;
+}
+
+function slugify(input: string): string {
+  const ascii = input
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+  return ascii || generateUlid().toLowerCase();
+}
+
+function spaceSlugFromScope(scope: ScopeRef): string {
+  if (scope.startsWith("space:")) {
+    return scope.slice("space:".length).split("/")[0] || "general";
+  }
+  return "general";
+}
+
+function targetPathForDoc(
+  scope: ScopeRef,
+  kind: DocumentKind,
+  slug: string,
+  nowIso: string,
+): { logicalPath: string; uri: string } {
+  const spaceSlug = spaceSlugFromScope(scope);
+
+  switch (kind) {
+    case "preference":
+      return { logicalPath: "profile/preferences.md", uri: "zhi://personal/preferences" };
+    case "interest":
+      return { logicalPath: "profile/interests.md", uri: "zhi://personal/interests" };
+    case "principle":
+      return { logicalPath: "profile/principles.md", uri: "zhi://personal/principles" };
+    case "active":
+      return { logicalPath: "working/active.md", uri: "zhi://personal/active" };
+    case "daily": {
+      const day = nowIso.slice(0, 10);
+      return {
+        logicalPath: `working/daily/${day}.md`,
+        uri: `zhi://working/daily/${day}`,
+      };
+    }
+    case "task":
+      return {
+        logicalPath: `working/tasks/${spaceSlug}-${slug}.md`,
+        uri: `zhi://working/tasks/${spaceSlug}-${slug}`,
+      };
+    case "concept":
+    case "decision":
+    case "playbook": {
+      const folder = `${kind}s`;
+      if (scope.startsWith("space:")) {
+        return {
+          logicalPath: `wiki/spaces/${spaceSlug}/${folder}/${slug}.md`,
+          uri: `zhi://space/${spaceSlug}/${folder}/${slug}`,
+        };
+      }
+      return {
+        logicalPath: `wiki/general/${folder}/${slug}.md`,
+        uri: `zhi://general/${folder}/${slug}`,
+      };
+    }
+    default:
+      return {
+        logicalPath: `wiki/general/concepts/${slug}.md`,
+        uri: `zhi://general/concepts/${slug}`,
+      };
+  }
+}
+
+async function appendWikiLog(
+  store: ZhiStore,
+  action: string,
+  bullets: string[],
+  nowIso: string,
+): Promise<void> {
+  if (bullets.length === 0) return;
+  const heading = `\n## [${nowIso.slice(0, 19).replace("T", " ")}] ${action}\n`;
+  const lines = bullets.map((b) => `- ${b}`).join("\n");
+  await store.storage.append("wiki/log.md", `${heading}${lines}\n`);
+}
+
+async function markSuperseded(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  oldIds: string[],
+  newId: string,
+  nowIso: string,
+  embedder?: EmbeddingProvider,
+): Promise<string[]> {
+  const updated: string[] = [];
+  if (oldIds.length === 0) return updated;
+
+  const prefixes = ["wiki", "working", "profile"] as const;
+  for (const prefix of prefixes) {
+    const files = await store.storage.list(prefix);
+    for (const file of files) {
+      if (!file.path.endsWith(".md") || file.path === "wiki/log.md") continue;
+      const snap = await store.storage.read(file.path);
+      if (!snap) continue;
+      let doc: ZhiDocument;
+      try {
+        doc = parseMarkdownDocument(snap.content);
+      } catch {
+        continue;
+      }
+      if (!oldIds.includes(doc.frontmatter.id)) continue;
+
+      const nextDoc: ZhiDocument = {
+        frontmatter: {
+          ...doc.frontmatter,
+          status: "superseded",
+          superseded_by: newId,
+          updated_at: nowIso,
+        },
+        body: doc.body,
+      };
+      await store.storage.write(
+        file.path,
+        serializeMarkdownDocument(nextDoc),
+        snap.etag,
+      );
+      if (index) {
+        await index.upsertFile(store, file.path, embedder);
+      }
+      updated.push(file.path);
+    }
+  }
+  return updated;
+}
+
+export async function refreshWikiIndexes(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  now: Date = new Date(),
+): Promise<void> {
+  const wikiFiles = await store.storage.list("wiki");
+  const spaces = new Map<string, Array<{ path: string; title: string; kind: string }>>();
+
+  for (const file of wikiFiles) {
+    if (
+      !file.path.endsWith(".md") ||
+      file.path === "wiki/index.md" ||
+      file.path === "wiki/log.md" ||
+      file.path.endsWith("/_index.md")
+    ) {
+      continue;
+    }
+    const snap = await store.storage.read(file.path);
+    if (!snap) continue;
+    try {
+      const doc = parseMarkdownDocument(snap.content);
+      if (doc.frontmatter.status !== "active") continue;
+      const titleLine =
+        doc.body
+          .split("\n")
+          .find((l) => l.trim().startsWith("# "))
+          ?.trim()
+          .slice(2)
+          .trim() ?? path.basename(file.path, ".md");
+      const space = spaceSlugFromScope(doc.frontmatter.scope);
+      if (!spaces.has(space)) spaces.set(space, []);
+      spaces.get(space)!.push({
+        path: file.path,
+        title: titleLine,
+        kind: doc.frontmatter.kind,
+      });
+    } catch {
+      // Skip invalid files
+    }
+  }
+
+  const nowIso = now.toISOString();
+  const topLines: string[] = ["# Zhi Wiki Index", "", "## Spaces"];
+
+  for (const [space, entries] of Array.from(spaces.entries()).sort()) {
+    entries.sort((a, b) => a.path.localeCompare(b.path));
+    if (space !== "general") {
+      const subIndexPath = `wiki/spaces/${space}/_index.md`;
+      const existingSub = await store.storage.read(subIndexPath);
+      const existingId = existingSub
+        ? (() => {
+            try {
+              return parseMarkdownDocument(existingSub.content).frontmatter.id;
+            } catch {
+              return generateUlid(now.getTime());
+            }
+          })()
+        : generateUlid(now.getTime());
+
+      const bodyLines = [
+        `# Space: ${space}`,
+        "",
+        ...entries.map((e) => {
+          const rel = e.path.replace(`wiki/spaces/${space}/`, "").replace(/\.md$/, "");
+          return `- [${e.kind}] [[${rel}|${e.title}]]`;
+        }),
+      ];
+
+      await writeDocumentAsAi(
+        store.storage,
+        subIndexPath,
+        {
+          frontmatter: {
+            id: existingId,
+            uri: `zhi://space/${space}/index`,
+            scope: `space:${space}`,
+            kind: "index",
+            status: "active",
+            pinned: true,
+            ttl_days: null,
+            supersedes: [],
+            superseded_by: null,
+            sources: [],
+            entities: [space],
+            created_at: nowIso,
+            updated_at: nowIso,
+            last_ai_hash: null,
+          },
+          body: bodyLines.join("\n"),
+        },
+        now,
+      );
+      if (index) await index.upsertFile(store, subIndexPath);
+      topLines.push(`- [[spaces/${space}/_index|${space}]] (${entries.length} pages)`);
+    }
+  }
+
+  topLines.push("", "## General");
+  const generalEntries = spaces.get("general") ?? [];
+  for (const e of generalEntries) {
+    const rel = e.path.replace("wiki/", "").replace(/\.md$/, "");
+    topLines.push(`- [${e.kind}] [[${rel}|${e.title}]]`);
+  }
+
+  const existingTop = await store.storage.read("wiki/index.md");
+  const topId = existingTop
+    ? (() => {
+        try {
+          return parseMarkdownDocument(existingTop.content).frontmatter.id;
+        } catch {
+          return generateUlid(now.getTime());
+        }
+      })()
+    : generateUlid(now.getTime());
+
+  await writeDocumentAsAi(
+    store.storage,
+    "wiki/index.md",
+    {
+      frontmatter: {
+        id: topId,
+        uri: "zhi://wiki/index",
+        scope: "personal",
+        kind: "index",
+        status: "active",
+        pinned: true,
+        ttl_days: null,
+        supersedes: [],
+        superseded_by: null,
+        sources: [],
+        entities: [],
+        created_at: nowIso,
+        updated_at: nowIso,
+        last_ai_hash: null,
+      },
+      body: topLines.join("\n"),
+    },
+    now,
+  );
+  if (index) await index.upsertFile(store, "wiki/index.md");
+}
+
+export interface RememberParams {
+  title: string;
+  content: string;
+  scope: ScopeRef;
+  kind: Exclude<DocumentKind, "raw" | "index">;
+  entities?: string[] | undefined;
+  supersedes?: string[] | undefined;
+  pinned?: boolean | undefined;
+  ttlDays?: number | null | undefined;
+  author?: "human" | "ai" | undefined;
+  sources?: string[] | undefined;
+}
+
+export interface RememberResult {
+  id: string;
+  uri: string;
+  path: string;
+  rawId: string;
+  outcome: "written" | "conflict_preserved";
+  conflictPath?: string | undefined;
+  supersededPaths: string[];
+}
+
+export async function rememberItem(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  params: RememberParams,
+  options?: {
+    embedder?: EmbeddingProvider | undefined;
+    now?: Date | undefined;
+  },
+): Promise<RememberResult> {
+  const now = options?.now ?? new Date();
+  const nowIso = now.toISOString();
+
+  // Always archive immutable raw provenance first (Constitution Rule 2 & 6)
+  const raw = await ingestSource(
+    store,
+    index,
+    {
+      kind: "text",
+      title: params.title,
+      content: `# ${params.title}\n\n${params.content}`,
+      scope: params.scope,
+      sourceChannel: params.author === "ai" ? "dialogue-insight" : "explicit-remember",
+    },
+    {
+      embedder: options?.embedder,
+      queueForConsolidation: false,
+      now,
+    },
+  );
+
+  const sources = Array.from(new Set([`raw:${raw.rawId}`, ...(params.sources ?? [])]));
+  const slug = slugify(params.title);
+  const target = targetPathForDoc(params.scope, params.kind, slug, nowIso);
+  const existingSnap = await store.storage.read(target.logicalPath);
+
+  // Append into shared single-file layers (profile/*, working/active.md, working/daily/*)
+  const isAppendableFile =
+    params.kind === "preference" ||
+    params.kind === "interest" ||
+    params.kind === "principle" ||
+    params.kind === "active" ||
+    params.kind === "daily";
+
+  let docId = generateUlid(now.getTime());
+  let doc: ZhiDocument;
+
+  if (isAppendableFile && existingSnap) {
+    const existing = parseMarkdownDocument(existingSnap.content);
+    docId = existing.frontmatter.id;
+    const stamp = nowIso.slice(0, 10);
+    const addition = `\n## ${params.title} (${stamp})\n\n${params.content.trim()}\n<!-- source: raw:${raw.rawId} -->`;
+    doc = {
+      frontmatter: {
+        ...existing.frontmatter,
+        sources: Array.from(new Set([...existing.frontmatter.sources, ...sources])),
+        entities: Array.from(
+          new Set([...existing.frontmatter.entities, ...(params.entities ?? [])]),
+        ),
+        updated_at: nowIso,
+      },
+      body: `${existing.body.trimEnd()}\n${addition}`,
+    };
+  } else {
+    doc = {
+      frontmatter: {
+        id: docId,
+        uri: target.uri,
+        scope: params.scope,
+        kind: params.kind,
+        status: "active",
+        pinned: params.pinned ?? false,
+        ttl_days:
+          params.ttlDays !== undefined
+            ? params.ttlDays
+            : params.kind === "active"
+              ? 14
+              : null,
+        supersedes: params.supersedes ?? [],
+        superseded_by: null,
+        sources,
+        entities: params.entities ?? [],
+        created_at: nowIso,
+        updated_at: nowIso,
+        last_ai_hash: null,
+      },
+      body: `# ${params.title}\n\n${params.content.trim()}`,
+    };
+  }
+
+  let outcome: "written" | "conflict_preserved" = "written";
+  let conflictPath: string | undefined;
+
+  if (params.author === "ai") {
+    const res: AiWriteResult = await writeDocumentAsAi(
+      store.storage,
+      target.logicalPath,
+      doc,
+      now,
+    );
+    outcome = res.outcome;
+    if (res.outcome === "conflict_preserved") {
+      conflictPath = res.conflictPath;
+    }
+  } else {
+    await writeDocumentAsHuman(
+      store.storage,
+      target.logicalPath,
+      doc,
+      existingSnap?.etag,
+      now,
+    );
+  }
+
+  const supersededPaths =
+    outcome === "written"
+      ? await markSuperseded(
+          store,
+          index,
+          params.supersedes ?? [],
+          docId,
+          nowIso,
+          options?.embedder,
+        )
+      : [];
+
+  if (outcome === "written" && index) {
+    await index.upsertFile(store, target.logicalPath, options?.embedder);
+  }
+
+  if (outcome === "written" && target.logicalPath.startsWith("wiki/")) {
+    await refreshWikiIndexes(store, index, now);
+  }
+
+  await appendWikiLog(
+    store,
+    "remember",
+    [
+      outcome === "written"
+        ? `Wrote ${target.logicalPath} (${params.kind}, id=${docId}, source=raw:${raw.rawId})`
+        : `Conflict preserved for ${target.logicalPath} -> ${conflictPath}`,
+      ...supersededPaths.map((p) => `Superseded ${p} -> ${docId}`),
+    ],
+    nowIso,
+  );
+
+  await recordAudit(store, {
+    action: "remember",
+    summary: `${outcome}: ${target.logicalPath}`,
+    refs: [docId, `raw:${raw.rawId}`],
+    timestamp: nowIso,
+  });
+
+  return {
+    id: docId,
+    uri: target.uri,
+    path: target.logicalPath,
+    rawId: raw.rawId,
+    outcome,
+    conflictPath,
+    supersededPaths,
+  };
+}
+
+export interface ForgetResult {
+  found: boolean;
+  path?: string | undefined;
+  mode: "retired" | "deleted";
+}
+
+export async function forgetItem(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  idOrUriOrPath: string,
+  options?: { hard?: boolean | undefined; now?: Date | undefined },
+): Promise<ForgetResult> {
+  const nowIso = (options?.now ?? new Date()).toISOString();
+  const cleanTarget = idOrUriOrPath.trim();
+
+  const prefixes = ["wiki", "working", "profile"] as const;
+  for (const prefix of prefixes) {
+    const files = await store.storage.list(prefix);
+    for (const file of files) {
+      if (!file.path.endsWith(".md") || file.path === "wiki/log.md") continue;
+      const snap = await store.storage.read(file.path);
+      if (!snap) continue;
+      let doc: ZhiDocument;
+      try {
+        doc = parseMarkdownDocument(snap.content);
+      } catch {
+        continue;
+      }
+      if (
+        doc.frontmatter.id !== cleanTarget &&
+        doc.frontmatter.uri !== cleanTarget &&
+        file.path !== cleanTarget
+      ) {
+        continue;
+      }
+
+      if (options?.hard) {
+        await store.storage.delete(file.path);
+        index?.removePath(file.path);
+        await appendWikiLog(store, "forget", [`Deleted ${file.path} (id=${doc.frontmatter.id})`], nowIso);
+        await recordAudit(store, {
+          action: "forget",
+          summary: `deleted ${file.path}`,
+          refs: [doc.frontmatter.id],
+          timestamp: nowIso,
+        });
+        return { found: true, path: file.path, mode: "deleted" };
+      }
+
+      const retired: ZhiDocument = {
+        frontmatter: {
+          ...doc.frontmatter,
+          status: "retired",
+          updated_at: nowIso,
+        },
+        body: doc.body,
+      };
+      await store.storage.write(
+        file.path,
+        serializeMarkdownDocument(retired),
+        snap.etag,
+      );
+      if (index) await index.upsertFile(store, file.path);
+      await appendWikiLog(store, "forget", [`Retired ${file.path} (id=${doc.frontmatter.id})`], nowIso);
+      await recordAudit(store, {
+        action: "forget",
+        summary: `retired ${file.path}`,
+        refs: [doc.frontmatter.id],
+        timestamp: nowIso,
+      });
+      return { found: true, path: file.path, mode: "retired" };
+    }
+  }
+
+  return { found: false, mode: options?.hard ? "deleted" : "retired" };
+}
+
+export interface ExtractedProposal {
+  title: string;
+  content: string;
+  scope: ScopeRef;
+  kind: Exclude<DocumentKind, "raw" | "index">;
+  entities?: string[];
+  supersedes?: string[];
+  sources: string[];
+  ttl_days?: number | null;
+}
+
+export interface ConsolidationExtractionPayload {
+  items: ExtractedProposal[];
+}
+
+export interface ConsolidateReport {
+  processedInboxFiles: number;
+  archivedRawIds: string[];
+  writtenPaths: string[];
+  conflictPaths: string[];
+  rejectedUnprovenanced: number;
+  retiredExpired: string[];
+  skippedReason?: string | undefined;
+}
+
+const CONSOLIDATE_SYSTEM_PROMPT = `You are Zhi's knowledge consolidation engine.
+Given raw user sessions or ingested documents (each with a raw:<id> identifier) and existing active items, extract ONLY durable, private, high-signal knowledge worth remembering.
+
+Rules:
+1. Reject generic world knowledge, temporary noise, unconfirmed guesses, or unexecuted proposals.
+2. Every extracted item MUST include at least one valid "raw:<id>" from the provided input in "sources". Never invent sources.
+3. Choose the right kind:
+   - "preference" / "interest" / "principle": slow-changing personal profile facts (scope: "personal")
+   - "active": short-term ongoing focus (include ttl_days, e.g. 14)
+   - "daily": concise daily activity summary
+   - "task": completed key task retrospective
+   - "concept" / "decision" / "playbook": durable wiki knowledge (decisions explain why; playbooks explain how-to / pitfalls)
+4. If a new decision or fact contradicts an existing active item ID provided in context, put the old ID in "supersedes".
+
+Return strictly valid JSON: {"items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days" }]}.`;
+
+export async function consolidate(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  options?: {
+    llm?: LlmClient | undefined;
+    embedder?: EmbeddingProvider | undefined;
+    now?: Date | undefined;
+  },
+): Promise<ConsolidateReport> {
+  const now = options?.now ?? new Date();
+  const nowIso = now.toISOString();
+
+  const lock = await store.storage.acquireLock("consolidate", 120_000);
+  if (!lock) {
+    return {
+      processedInboxFiles: 0,
+      archivedRawIds: [],
+      writtenPaths: [],
+      conflictPaths: [],
+      rejectedUnprovenanced: 0,
+      retiredExpired: [],
+      skippedReason: "lock_busy",
+    };
+  }
+
+  try {
+    const inboxFiles = (await store.storage.list("staging/inbox")).filter((f) =>
+      f.path.endsWith(".jsonl"),
+    );
+
+    const archivedRawIds: string[] = [];
+    const validRawSet = new Set<string>();
+    const rawSummariesForPrompt: string[] = [];
+
+    for (const file of inboxFiles) {
+      const snap = await store.storage.read(file.path);
+      if (!snap) continue;
+      const lines = snap.content
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const hookEvents: Array<{
+        scope: ScopeRef;
+        harness?: string;
+        sessionId?: string;
+        role?: string;
+        text?: string;
+        timestamp?: string;
+      }> = [];
+
+      for (const line of lines) {
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          if (parsed.type === "ingested_raw" && typeof parsed.rawId === "string") {
+            const rawSnap =
+              typeof parsed.rawPath === "string"
+                ? await store.storage.read(parsed.rawPath)
+                : null;
+            validRawSet.add(`raw:${parsed.rawId}`);
+            archivedRawIds.push(parsed.rawId);
+            rawSummariesForPrompt.push(
+              `[raw:${parsed.rawId}] scope=${String(parsed.scope)} title=${String(parsed.title ?? "")}\n${rawSnap?.content.slice(0, 4000) ?? ""}`,
+            );
+          } else if (parsed.type === "hook_event") {
+            hookEvents.push(
+              parsed as {
+                scope: ScopeRef;
+                harness?: string;
+                sessionId?: string;
+                role?: string;
+                text?: string;
+                timestamp?: string;
+              },
+            );
+          }
+        } catch {
+          // Skip malformed inbox line
+        }
+      }
+
+      if (hookEvents.length > 0) {
+        const scope = hookEvents[0]!.scope;
+        const transcript = hookEvents
+          .map((e) => `[${e.role ?? "event"} @ ${e.timestamp ?? ""}] ${e.text ?? ""}`)
+          .join("\n\n");
+        const archived = await ingestSource(
+          store,
+          index,
+          {
+            kind: "text",
+            title: `Session ${hookEvents[0]!.harness ?? "agent"}/${hookEvents[0]!.sessionId ?? "unknown"}`,
+            content: transcript,
+            scope,
+            sourceChannel: `${hookEvents[0]!.harness ?? "agent"}-session`,
+            sourceRef: hookEvents[0]!.sessionId ?? path.basename(file.path),
+          },
+          {
+            embedder: options?.embedder,
+            queueForConsolidation: false,
+            now,
+          },
+        );
+        validRawSet.add(`raw:${archived.rawId}`);
+        archivedRawIds.push(archived.rawId);
+        rawSummariesForPrompt.push(
+          `[raw:${archived.rawId}] scope=${scope}\n${transcript.slice(0, 6000)}`,
+        );
+      }
+    }
+
+    const writtenPaths: string[] = [];
+    const conflictPaths: string[] = [];
+    let rejectedUnprovenanced = 0;
+
+    if (rawSummariesForPrompt.length > 0 && options?.llm) {
+      const payload = await options.llm.completeJson<ConsolidationExtractionPayload>(
+        CONSOLIDATE_SYSTEM_PROMPT,
+        rawSummariesForPrompt.join("\n\n---\n\n"),
+      );
+
+      for (const item of payload.items ?? []) {
+        // Programmatic provenance gate (Constitution Rule 6: anti-self-conditioning)
+        const verifiedSources = (item.sources ?? []).filter((s) =>
+          validRawSet.has(s),
+        );
+        if (verifiedSources.length === 0) {
+          rejectedUnprovenanced++;
+          continue;
+        }
+
+        const slug = slugify(item.title);
+        const target = targetPathForDoc(item.scope, item.kind, slug, nowIso);
+        const newId = generateUlid(now.getTime());
+
+        const doc: ZhiDocument = {
+          frontmatter: {
+            id: newId,
+            uri: target.uri,
+            scope: item.scope,
+            kind: item.kind,
+            status: "active",
+            pinned: false,
+            ttl_days: item.ttl_days ?? (item.kind === "active" ? 14 : null),
+            supersedes: item.supersedes ?? [],
+            superseded_by: null,
+            sources: verifiedSources,
+            entities: item.entities ?? [],
+            created_at: nowIso,
+            updated_at: nowIso,
+            last_ai_hash: null,
+          },
+          body: `# ${item.title}\n\n${item.content.trim()}`,
+        };
+
+        const res = await writeDocumentAsAi(
+          store.storage,
+          target.logicalPath,
+          doc,
+          now,
+        );
+        if (res.outcome === "written") {
+          writtenPaths.push(res.path);
+          if (item.supersedes && item.supersedes.length > 0) {
+            await markSuperseded(
+              store,
+              index,
+              item.supersedes,
+              newId,
+              nowIso,
+              options?.embedder,
+            );
+          }
+          if (index) {
+            await index.upsertFile(store, res.path, options?.embedder);
+          }
+        } else {
+          conflictPaths.push(res.conflictPath);
+        }
+      }
+    }
+
+    // TTL decay sweep: retire expired, non-pinned documents (Constitution Rule 10)
+    const retiredExpired: string[] = [];
+    for (const prefix of ["working", "wiki"] as const) {
+      const files = await store.storage.list(prefix);
+      for (const file of files) {
+        if (!file.path.endsWith(".md") || file.path === "wiki/log.md") continue;
+        const snap = await store.storage.read(file.path);
+        if (!snap) continue;
+        let doc: ZhiDocument;
+        try {
+          doc = parseMarkdownDocument(snap.content);
+        } catch {
+          continue;
+        }
+        if (
+          doc.frontmatter.status !== "active" ||
+          doc.frontmatter.pinned ||
+          doc.frontmatter.ttl_days === null
+        ) {
+          continue;
+        }
+        const ageDays =
+          (now.getTime() - Date.parse(doc.frontmatter.updated_at)) / 86_400_000;
+        if (ageDays > doc.frontmatter.ttl_days) {
+          const nextDoc: ZhiDocument = {
+            frontmatter: {
+              ...doc.frontmatter,
+              status: "retired",
+              updated_at: nowIso,
+            },
+            body: doc.body,
+          };
+          await store.storage.write(
+            file.path,
+            serializeMarkdownDocument(nextDoc),
+            snap.etag,
+          );
+          if (index) await index.upsertFile(store, file.path);
+          retiredExpired.push(file.path);
+        }
+      }
+    }
+
+    // Clear processed inbox files only after archiving/processing completed
+    if (options?.llm || inboxFiles.every((f) => f.path.includes("hook"))) {
+      for (const file of inboxFiles) {
+        await store.storage.delete(file.path);
+      }
+    }
+
+    if (writtenPaths.some((p) => p.startsWith("wiki/"))) {
+      await refreshWikiIndexes(store, index, now);
+    }
+
+    await appendWikiLog(
+      store,
+      "consolidate",
+      [
+        `Processed ${inboxFiles.length} inbox file(s), archived ${archivedRawIds.length} raw source(s).`,
+        ...writtenPaths.map((p) => `Updated ${p}`),
+        ...conflictPaths.map((p) => `Conflict preserved -> ${p}`),
+        ...retiredExpired.map((p) => `Retired expired ${p}`),
+      ],
+      nowIso,
+    );
+
+    if (await store.isInitialized()) {
+      await store.updateState((s) => ({
+        ...s,
+        last_consolidate_at: nowIso,
+      }));
+    }
+
+    await recordAudit(store, {
+      action: "consolidate",
+      summary: `written=${writtenPaths.length} conflicts=${conflictPaths.length} retired=${retiredExpired.length}`,
+      refs: [...archivedRawIds.map((id) => `raw:${id}`)],
+      timestamp: nowIso,
+    });
+
+    return {
+      processedInboxFiles: inboxFiles.length,
+      archivedRawIds,
+      writtenPaths,
+      conflictPaths,
+      rejectedUnprovenanced,
+      retiredExpired,
+    };
+  } finally {
+    await lock.release();
+  }
+}
+
+export interface LintIssue {
+  severity: "warn" | "error";
+  code:
+    | "broken_wikilink"
+    | "missing_provenance"
+    | "expired_ttl"
+    | "unresolved_conflict"
+    | "superseded_missing_pointer";
+  path: string;
+  detail: string;
+}
+
+export interface LintReport {
+  ok: boolean;
+  issues: LintIssue[];
+}
+
+export async function lintStore(
+  store: ZhiStore,
+  now: Date = new Date(),
+): Promise<LintReport> {
+  const issues: LintIssue[] = [];
+  const allPaths = new Set<string>();
+  const allDocs: Array<{ path: string; doc: ZhiDocument }> = [];
+
+  for (const prefix of ["profile", "working", "wiki"] as const) {
+    const files = await store.storage.list(prefix);
+    for (const file of files) {
+      if (!file.path.endsWith(".md") || file.path === "wiki/log.md") continue;
+      allPaths.add(file.path.toLowerCase().replace(/\.md$/i, ""));
+      const snap = await store.storage.read(file.path);
+      if (!snap) continue;
+      try {
+        allDocs.push({ path: file.path, doc: parseMarkdownDocument(snap.content) });
+      } catch {
+        // Frontmatter parse errors are covered by doctor
+      }
+    }
+  }
+
+  for (const { path: docPath, doc } of allDocs) {
+    const fm = doc.frontmatter;
+
+    // 1. Check broken wikilinks
+    for (const link of extractWikiLinks(doc.body)) {
+      const target = link.toLowerCase().replace(/\.md$/i, "");
+      const found = Array.from(allPaths).some(
+        (p) => p === target || p.endsWith(`/${target}`),
+      );
+      if (!found) {
+        issues.push({
+          severity: "warn",
+          code: "broken_wikilink",
+          path: docPath,
+          detail: `Unresolved wikilink [[${link}]]`,
+        });
+      }
+    }
+
+    // 2. Check provenance on non-index wiki pages
+    if (
+      docPath.startsWith("wiki/") &&
+      fm.kind !== "index" &&
+      fm.sources.length === 0
+    ) {
+      issues.push({
+        severity: "error",
+        code: "missing_provenance",
+        path: docPath,
+        detail: "Wiki page has empty sources[]; must trace back to raw evidence",
+      });
+    }
+
+    // 3. Check expired TTL not yet retired
+    if (fm.status === "active" && !fm.pinned && fm.ttl_days !== null) {
+      const ageDays = (now.getTime() - Date.parse(fm.updated_at)) / 86_400_000;
+      if (ageDays > fm.ttl_days) {
+        issues.push({
+          severity: "warn",
+          code: "expired_ttl",
+          path: docPath,
+          detail: `Exceeded ttl_days=${fm.ttl_days} (${Math.floor(ageDays)}d old)`,
+        });
+      }
+    }
+
+    // 4. Check superseded pointer integrity
+    if (fm.status === "superseded" && !fm.superseded_by) {
+      issues.push({
+        severity: "error",
+        code: "superseded_missing_pointer",
+        path: docPath,
+        detail: "Document status is superseded but superseded_by is null",
+      });
+    }
+  }
+
+  // 5. Unresolved conflict proposals
+  const conflicts = await store.storage.list("staging/conflicts");
+  for (const c of conflicts) {
+    issues.push({
+      severity: "warn",
+      code: "unresolved_conflict",
+      path: c.path,
+      detail: "Pending AI proposal waiting for human reconciliation",
+    });
+  }
+
+  return {
+    ok: issues.every((i) => i.severity !== "error"),
+    issues,
+  };
+}
