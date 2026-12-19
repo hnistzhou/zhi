@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,109 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const name = "zhi";
 export const inject = ["tools", "systemPrompt"];
+
+const DSH_SKILL_RANK = 550;
+const DSH_SKILL_SOURCE = "custom";
+
+function parseSkillFrontmatter(text) {
+  if (!text.startsWith("---")) return null;
+  const end = text.indexOf("\n---", 3);
+  if (end === -1) return null;
+  const block = text.slice(3, end);
+  const body = text.slice(end + 4).replace(/^\n+/, "");
+  const metadata = {};
+  for (const line of block.split("\n")) {
+    const match = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line.trim());
+    if (!match) continue;
+    let value = match[2].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    metadata[match[1]] = value;
+  }
+  return { metadata, body };
+}
+
+async function parseDshSkillFile(skillFile, signal) {
+  let text;
+  try {
+    text = await readFile(skillFile, "utf8");
+  } catch {
+    return undefined;
+  }
+  if (signal?.aborted) return undefined;
+  const parsed = parseSkillFrontmatter(text);
+  if (!parsed || !parsed.metadata.name) return undefined;
+  return {
+    name: parsed.metadata.name,
+    description: parsed.metadata.description ?? "",
+    whenToUse: parsed.metadata.whenToUse,
+    metadata: parsed.metadata,
+    content: parsed.body,
+  };
+}
+
+async function discoverDshSkills(skillsRoot, signal) {
+  let entries;
+  try {
+    entries = await readdir(skillsRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const candidates = [];
+  for (const entry of entries) {
+    if (signal?.aborted) break;
+    if (!entry.isDirectory()) continue;
+    const skillDir = path.join(skillsRoot, entry.name);
+    const skillFile = path.join(skillDir, "SKILL.md");
+    const parsed = await parseDshSkillFile(skillFile, signal);
+    if (!parsed) continue;
+    candidates.push({
+      name: parsed.name,
+      description: parsed.description,
+      ...(parsed.whenToUse !== undefined ? { whenToUse: parsed.whenToUse } : {}),
+      invocation: { modelInvocable: true, userInvocable: true },
+      source: DSH_SKILL_SOURCE,
+      provider: name,
+      rank: DSH_SKILL_RANK,
+      locator: skillDir,
+      path: skillFile,
+      ...(Object.keys(parsed.metadata).length > 0 ? { metadata: parsed.metadata } : {}),
+    });
+  }
+  return candidates;
+}
+
+function registerZhiSkillsProvider(skillCtx, skillsRoot) {
+  if (!skillCtx?.skills || typeof skillCtx.skills.registerProvider !== "function") {
+    return;
+  }
+  skillCtx.skills.registerProvider(() => ({
+    name,
+    async list(options = {}) {
+      return discoverDshSkills(skillsRoot, options.signal);
+    },
+    async get(candidate, options = {}) {
+      const parsed = await parseDshSkillFile(candidate.path, options.signal);
+      if (!parsed) return undefined;
+      return {
+        name: parsed.name,
+        description: parsed.description,
+        ...(parsed.whenToUse !== undefined ? { whenToUse: parsed.whenToUse } : {}),
+        invocation: { modelInvocable: true, userInvocable: true },
+        source: DSH_SKILL_SOURCE,
+        provider: name,
+        resourceBase: { kind: "directory", path: candidate.locator },
+        path: candidate.path,
+        ...(Object.keys(parsed.metadata).length > 0 ? { metadata: parsed.metadata } : {}),
+        content: parsed.content,
+      };
+    },
+  }));
+}
 
 async function loadDefineTool() {
   try {
@@ -417,6 +521,16 @@ export function apply(ctx, config = {}) {
           timeoutMs: 2500,
         }).catch(() => {});
       }
+    });
+  }
+
+  // Register native DSH skills (/zhi-garden, /zhi-consolidate, etc.) via optional ctx.skills
+  const dshSkillsRoot = path.resolve(__dirname, "..", "skills");
+  if (ctx.skills && typeof ctx.skills.registerProvider === "function") {
+    registerZhiSkillsProvider(ctx, dshSkillsRoot);
+  } else if (typeof ctx.inject === "function") {
+    ctx.inject(["skills"], (skillCtx) => {
+      registerZhiSkillsProvider(skillCtx, dshSkillsRoot);
     });
   }
 }

@@ -331,7 +331,7 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
     const realBefore = await snapshotRealStoreState();
     const { cloneHome } = await createIsolatedZhiClone();
 
-    // Verify garden skills are shipped for Antigravity & Codex
+    // Verify garden skills are shipped for Antigravity, Codex, AND DSH (native ctx.skills provider)
     const agySkill = await readFile(
       path.join(REPO_ROOT, "adapters/antigravity/skills/garden/SKILL.md"),
       "utf8",
@@ -342,6 +342,25 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
     );
     expect(agySkill).toContain('action: "dashboard"');
     expect(codexSkill).toContain('action: "dashboard"');
+
+    const dshMod = await import(path.join(REPO_ROOT, "adapters/dsh/src/index.mjs"));
+    const dshProviders: Array<{ list: (opts?: Record<string, unknown>) => Promise<Array<{ name: string; path: string }>>; get: (c: { name: string; path: string }) => Promise<{ name: string; content: string } | undefined> }> = [];
+    dshMod.apply(
+      {
+        tools: { register: () => {} },
+        skills: { registerProvider: (factory: () => (typeof dshProviders)[number]) => dshProviders.push(factory()) },
+        on: () => {},
+      },
+      { home: cloneHome, repoRoot: REPO_ROOT },
+    );
+    expect(dshProviders.length).toBe(1);
+    const dshSkills = await dshProviders[0]!.list({});
+    const dshGarden = dshSkills.find((s) => s.name === "zhi-garden");
+    const dshConsolidate = dshSkills.find((s) => s.name === "zhi-consolidate");
+    expect(dshGarden).toBeDefined();
+    expect(dshConsolidate).toBeDefined();
+    const dshGardenBody = await dshProviders[0]!.get(dshGarden!);
+    expect(dshGardenBody?.content).toContain('action: "dashboard"');
 
     // Run real stdio MCP server against isolated clone to execute zhi_status(action="dashboard")
     const responses = await runMcpRequests(cloneHome, [
