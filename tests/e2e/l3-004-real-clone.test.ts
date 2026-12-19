@@ -364,14 +364,25 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
 
     const dshMod = await import(path.join(REPO_ROOT, "adapters/dsh/src/index.mjs"));
     const dshProviders: Array<{ list: (opts?: Record<string, unknown>) => Promise<Array<{ name: string; path: string }>>; get: (c: { name: string; path: string }) => Promise<{ name: string; content: string } | undefined> }> = [];
-    dshMod.apply(
-      {
-        tools: { register: () => {} },
-        skills: { registerProvider: (factory: () => (typeof dshProviders)[number]) => dshProviders.push(factory()) },
-        on: () => {},
+    // Simulate Cordis 4.2 strict proxy: reading ctx.skills without declaring "skills" in inject throws.
+    const strictCordisCtx = {
+      tools: { register: () => {} },
+      get skills() {
+        throw new Error('cannot get property "skills" without inject');
       },
-      { home: cloneHome, repoRoot: REPO_ROOT },
-    );
+      inject(deps: string[], cb: (subCtx: Record<string, unknown>) => void) {
+        if (deps.includes("skills")) {
+          cb({
+            skills: {
+              registerProvider: (factory: () => (typeof dshProviders)[number]) =>
+                dshProviders.push(factory()),
+            },
+          });
+        }
+      },
+      on: () => {},
+    };
+    dshMod.apply(strictCordisCtx, { home: cloneHome, repoRoot: REPO_ROOT });
     expect(dshProviders.length).toBe(1);
     const dshSkills = await dshProviders[0]!.list({});
     const dshGarden = dshSkills.find((s) => s.name === "zhi-garden");

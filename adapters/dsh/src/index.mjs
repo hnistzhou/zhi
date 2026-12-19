@@ -524,13 +524,17 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  // Register native DSH skills (/zhi-garden, /zhi-consolidate, etc.) via optional ctx.skills
+  // Register native DSH skills (/zhi-garden, /zhi-consolidate, etc.) via ctx.inject(["skills"]).
+  // IMPORTANT: In Cordis 4.2+, accessing ctx.skills without declaring "skills" in inject throws
+  // `Error: cannot get property "skills" without inject`. Using ctx.inject(["skills"], ...) first
+  // safely defers until @deepseek-ai/dsh-skill is ready (regardless of mount order) without
+  // blocking tools/systemPrompt on profiles without skills.
   const dshSkillsRoot = path.resolve(__dirname, "..", "skills");
-  if (ctx.skills && typeof ctx.skills.registerProvider === "function") {
-    registerZhiSkillsProvider(ctx, dshSkillsRoot);
-  } else if (typeof ctx.inject === "function") {
+  if (typeof ctx.inject === "function") {
     ctx.inject(["skills"], (skillCtx) => {
       registerZhiSkillsProvider(skillCtx, dshSkillsRoot);
     });
+  } else if (ctx.skills && typeof ctx.skills.registerProvider === "function") {
+    registerZhiSkillsProvider(ctx, dshSkillsRoot);
   }
 }
