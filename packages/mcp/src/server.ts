@@ -49,7 +49,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "zhi_search",
     description:
-      "Search personal memories, project decisions, playbooks, and wiki knowledge using hybrid BM25 + vector + graph recall. Returns compact summaries first; call zhi_read to inspect full details.",
+      "Search zhi memories and wiki knowledge (BM25 + RAG + graph). ONLY call when: (1) user references prior decisions/bugs/saved articles, (2) a relevant page appears in the injected _index.md map, (3) before major architectural decisions or complex debugging, or (4) user explicitly asks to search. Do NOT call routinely for ordinary coding edits.",
     inputSchema: {
       type: "object",
       properties: {
@@ -97,7 +97,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "zhi_remember",
     description:
-      "Persist a confirmed personal preference, active focus, project decision, playbook, or insight from dialogue into zhi with immutable raw provenance.",
+      "Explicitly persist a confirmed preference, decision, playbook, or deep-dialogue insight into zhi. ONLY call when the user asks to remember/save something or finalizes a major decision; routine capture runs automatically in the background.",
     inputSchema: {
       type: "object",
       properties: {

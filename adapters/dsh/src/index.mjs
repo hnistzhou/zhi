@@ -136,7 +136,7 @@ export function apply(ctx, config = {}) {
     wrapTool({
       name: "zhi_search",
       description:
-        "Search personal memories, project decisions, playbooks, and wiki knowledge in zhi (BM25 + RAG + graph). Call zhi_read on a hit to inspect full content.",
+        "Search zhi memories and wiki knowledge (BM25 + RAG + graph). ONLY call when the user references prior decisions/bugs/saved articles, when a relevant page appears in the injected _index.md map, before major architecture decisions/complex debugging, or when explicitly asked. Do NOT call routinely during normal coding.",
       parameters: {
         query: { type: "string", description: "Search query", required: true },
         scope: {
@@ -185,7 +185,7 @@ export function apply(ctx, config = {}) {
     wrapTool({
       name: "zhi_remember",
       description:
-        "Save a confirmed personal preference, active focus, project decision, playbook, or dialogue insight into zhi with raw provenance.",
+        "Explicitly save a confirmed preference, decision, playbook, or dialogue insight into zhi. ONLY call when the user asks to remember/save something or finalizes a major decision; routine capture runs automatically in the background.",
       parameters: {
         title: { type: "string", description: "Short descriptive title", required: true },
         content: { type: "string", description: "Concrete content to remember", required: true },
@@ -273,25 +273,56 @@ export function apply(ctx, config = {}) {
   );
 
   if (autoContext && typeof ctx.on === "function") {
+    const preRecalledSessions = new WeakSet();
     ctx.on("system-prompt/assemble", async (_input, context, next) => {
       const assembly = await next();
       if (context?.signal?.aborted) return assembly;
+      if (process.env.ZHI_CAPTURE_DISABLED === "1") return assembly;
+
+      const added = [];
       try {
         const text = await runZhiCli(["context"], config, { timeoutMs: 2500 });
-        if (!text) return assembly;
-        return {
-          ...assembly,
-          contexts: [...(assembly.contexts ?? []), { name: "zhi:context", text }],
-        };
+        if (text) added.push({ name: "zhi:context", text });
       } catch {
-        return assembly;
+        // Fail-open
       }
+
+      // B-tier silent first-turn pre-recall (zero agent tool calls)
+      try {
+        const session = context?.agent?.session;
+        if (session && !preRecalledSessions.has(session) && typeof session.deriveMessages === "function") {
+          const userMsgs = session
+            .deriveMessages()
+            .filter((m) => m.role === "user" && m.source?.kind === "user");
+          const firstPrompt = extractMessageText(userMsgs[0]);
+          if (firstPrompt) {
+            preRecalledSessions.add(session);
+            const preRecallText = await runZhiCli(
+              ["prerecall", firstPrompt.slice(0, 400)],
+              config,
+              { timeoutMs: 1200 },
+            );
+            if (preRecallText) {
+              added.push({ name: "zhi:pre-recall", text: preRecallText });
+            }
+          }
+        }
+      } catch {
+        // Fail-open
+      }
+
+      if (added.length === 0) return assembly;
+      return {
+        ...assembly,
+        contexts: [...(assembly.contexts ?? []), ...added],
+      };
     });
   }
 
   if (autoCapture && typeof ctx.on === "function") {
     const turnBuffers = new WeakMap();
     ctx.on("session/event", (session, event) => {
+      if (process.env.ZHI_CAPTURE_DISABLED === "1") return;
       if (!event || !session) return;
       if (event.type === "turn/start") {
         turnBuffers.set(session, []);

@@ -34,6 +34,15 @@ export const DEFAULT_CONFIG: ZhiConfig = {
   capture: {
     enabled: true,
   },
+  loop: {
+    first_turn_prerecall: true,
+    prerecall_min_score: 0.018,
+    prerecall_max_tokens: 600,
+    preference_auto_promote_count: 2,
+    candidate_ttl_days: 30,
+    daily_hour: 23,
+    weekly_day: 0,
+  },
 };
 
 export const DEFAULT_STATE: ZhiState = {
@@ -319,6 +328,25 @@ export class ZhiStore {
       },
       capture: {
         enabled: parsed.capture?.enabled ?? DEFAULT_CONFIG.capture.enabled,
+      },
+      loop: {
+        first_turn_prerecall:
+          parsed.loop?.first_turn_prerecall ??
+          DEFAULT_CONFIG.loop.first_turn_prerecall,
+        prerecall_min_score:
+          parsed.loop?.prerecall_min_score ??
+          DEFAULT_CONFIG.loop.prerecall_min_score,
+        prerecall_max_tokens:
+          parsed.loop?.prerecall_max_tokens ??
+          DEFAULT_CONFIG.loop.prerecall_max_tokens,
+        preference_auto_promote_count:
+          parsed.loop?.preference_auto_promote_count ??
+          DEFAULT_CONFIG.loop.preference_auto_promote_count,
+        candidate_ttl_days:
+          parsed.loop?.candidate_ttl_days ??
+          DEFAULT_CONFIG.loop.candidate_ttl_days,
+        daily_hour: parsed.loop?.daily_hour ?? DEFAULT_CONFIG.loop.daily_hour,
+        weekly_day: parsed.loop?.weekly_day ?? DEFAULT_CONFIG.loop.weekly_day,
       },
     };
   }

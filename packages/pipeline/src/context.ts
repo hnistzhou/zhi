@@ -3,6 +3,7 @@ import {
   type ZhiStore,
   parseMarkdownDocument,
 } from "@zhi/core";
+import type { EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
 
 export interface StartupContextOptions {
   currentSpace?: ScopeRef | undefined;
@@ -169,5 +170,97 @@ export async function assembleStartupContext(
     maxTokens,
     includedPaths,
     truncated,
+  };
+}
+
+export interface FirstTurnPreRecallOptions {
+  query: string;
+  currentSpace?: ScopeRef | undefined;
+  excludeIds?: string[] | undefined;
+  minScore?: number | undefined;
+  maxTokens?: number | undefined;
+  topK?: number | undefined;
+}
+
+export interface FirstTurnPreRecallResult {
+  text: string;
+  hitIds: string[];
+  estimatedTokens: number;
+}
+
+/**
+ * B-tier silent first-turn pre-recall (Spec 02 §2.1):
+ * Runs one fast hybrid search on the user's opening prompt and returns up to 3
+ * high-confidence compact cards (<= maxTokens) without consuming an agent tool call.
+ */
+export async function assembleFirstTurnPreRecall(
+  store: ZhiStore,
+  index: ZhiIndex,
+  options: FirstTurnPreRecallOptions,
+  embedder?: EmbeddingProvider,
+): Promise<FirstTurnPreRecallResult> {
+  const query = options.query.trim();
+  if (!query) {
+    return { text: "", hitIds: [], estimatedTokens: 0 };
+  }
+
+  const config = await store.getConfig();
+  if (!config.loop.first_turn_prerecall) {
+    return { text: "", hitIds: [], estimatedTokens: 0 };
+  }
+
+  const minScore = options.minScore ?? config.loop.prerecall_min_score;
+  const maxTokens = Math.max(
+    100,
+    options.maxTokens ?? config.loop.prerecall_max_tokens,
+  );
+  const maxChars = Math.floor(maxTokens * 2.5);
+  const topK = Math.max(1, Math.min(5, options.topK ?? 3));
+  const exclude = new Set(options.excludeIds ?? []);
+
+  const searchRes = await index.search(
+    {
+      query,
+      currentSpace: options.currentSpace,
+      topK: topK + exclude.size + 2,
+      includeHistory: false,
+      includeRaw: false,
+    },
+    embedder,
+  );
+
+  const selected = searchRes.hits
+    .filter(
+      (h) =>
+        h.kind !== "index" &&
+        !exclude.has(h.id) &&
+        h.score >= minScore,
+    )
+    .slice(0, topK);
+
+  if (selected.length === 0) {
+    return { text: "", hitIds: [], estimatedTokens: 0 };
+  }
+
+  const header =
+    "[zhi pre-recall — high-confidence context for this task; call zhi_read(id) only if full details are needed]\n";
+  let text = header;
+  const hitIds: string[] = [];
+
+  for (const hit of selected) {
+    const line = `- [${hit.kind}] ${hit.title} (${hit.id}): ${hit.snippet}\n`;
+    if (text.length + line.length > maxChars) break;
+    text += line;
+    hitIds.push(hit.id);
+  }
+
+  if (hitIds.length === 0) {
+    return { text: "", hitIds: [], estimatedTokens: 0 };
+  }
+
+  return {
+    text: text.trimEnd(),
+    hitIds,
+    estimatedTokens: estimateTokens(text),
   };
 }

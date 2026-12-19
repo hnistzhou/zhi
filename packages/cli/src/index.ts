@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   type DocumentKind,
   type ScopeRef,
@@ -9,18 +10,23 @@ import {
 import { ZhiIndex } from "@zhi/index-sqlite";
 import { runStdioMcpServer } from "@zhi/mcp";
 import {
+  assembleFirstTurnPreRecall,
   assembleStartupContext,
   captureHookEvent,
   consolidate,
   createEmbeddingProvider,
+  createHostCliLlmClient,
   createLlmClient,
   forgetItem,
+  getScheduleStatus,
   ingestSource,
+  installSchedule,
   lintStore,
   readAudit,
   recordAudit,
   rememberItem,
   setupStore,
+  uninstallSchedule,
 } from "@zhi/pipeline";
 
 export interface CliIo {
@@ -58,13 +64,15 @@ Commands:
   resume                    Resume automatic capture
   space [dir]               Show resolved logical space scope for a directory
   context [dir]             Assemble budgeted startup context block
+  prerecall <query>         Run B-tier high-confidence first-turn pre-recall
   reindex                   Rebuild derived SQLite index (BM25 + vectors + graph)
   search <query>            Hybrid search across memories and wiki
   read <id|uri|path>        Read full document details and graph links
   remember <content>        Persist an explicit memory/insight (--title, --kind, --scope)
   ingest <path|url>         Ingest raw text (--text), file, or URL into raw/
   forget <id|uri|path>      Retire (or --hard delete) a memory/wiki document
-  consolidate               Process staging inbox, extract knowledge, and run TTL decay
+  consolidate               Process inbox, extract knowledge, auto-promote preferences (--daily|--weekly)
+  schedule <install|status|uninstall> Manage unattended macOS launchd consolidation jobs
   lint                      Check broken wikilinks, provenance, expired TTL, and conflicts
   audit [--limit N]         Show recent recall and write audit log entries
   hook <event>              Host hook entrypoint (--harness <name> [--cwd <dir>])
@@ -91,6 +99,11 @@ interface ParsedArgs {
   embedModel: string | undefined;
   ollamaUrl: string | undefined;
   skipReindex: boolean;
+  daily: boolean;
+  weekly: boolean;
+  dailyHour: number | undefined;
+  weeklyDay: number | undefined;
+  noLlm: boolean;
   supersedes: string[];
   entities: string[];
   topK: number | undefined;
@@ -118,6 +131,11 @@ function parseArgs(argv: string[]): ParsedArgs {
   let embedModel: string | undefined;
   let ollamaUrl: string | undefined;
   let skipReindex = false;
+  let daily = false;
+  let weekly = false;
+  let dailyHour: number | undefined;
+  let weeklyDay: number | undefined;
+  let noLlm = false;
   const supersedes: string[] = [];
   const entities: string[] = [];
   let topK: number | undefined;
@@ -151,6 +169,22 @@ function parseArgs(argv: string[]): ParsedArgs {
       pinned = true;
     } else if (arg === "--skip-reindex") {
       skipReindex = true;
+    } else if (arg === "--daily") {
+      daily = true;
+    } else if (arg === "--weekly") {
+      weekly = true;
+    } else if (arg === "--no-llm") {
+      noLlm = true;
+    } else if (arg === "--daily-hour" || arg.startsWith("--daily-hour=")) {
+      let val: string | undefined;
+      [val, i] = takeValue(arg, "--daily-hour", i);
+      const n = Number(val);
+      if (Number.isInteger(n) && n >= 0 && n <= 23) dailyHour = n;
+    } else if (arg === "--weekly-day" || arg.startsWith("--weekly-day=")) {
+      let val: string | undefined;
+      [val, i] = takeValue(arg, "--weekly-day", i);
+      const n = Number(val);
+      if (Number.isInteger(n) && n >= 0 && n <= 6) weeklyDay = n;
     } else if (arg === "--embed-model" || arg.startsWith("--embed-model=")) {
       [embedModel, i] = takeValue(arg, "--embed-model", i);
     } else if (arg === "--ollama-url" || arg.startsWith("--ollama-url=")) {
@@ -216,6 +250,11 @@ function parseArgs(argv: string[]): ParsedArgs {
     embedModel,
     ollamaUrl,
     skipReindex,
+    daily,
+    weekly,
+    dailyHour,
+    weeklyDay,
+    noLlm,
     supersedes,
     entities,
     topK,
@@ -456,6 +495,39 @@ export async function runCli(
           io.stdout(ctx.text);
         }
         return 0;
+      }
+
+      case "prerecall": {
+        if (!(await store.isInitialized())) return 0;
+        const query = args.positionals.join(" ").trim();
+        if (!query) return 0;
+        const cfg = await store.getConfig();
+        const embedder = cfg.models.embed
+          ? createEmbeddingProvider(cfg.models.embed)
+          : undefined;
+        const idx = ZhiIndex.openForStore(store);
+        try {
+          if (idx.stats().documents === 0) return 0;
+          const res = await assembleFirstTurnPreRecall(
+            store,
+            idx,
+            {
+              query,
+              currentSpace: resolveSpaceFromCwd(args.cwd ?? process.cwd()),
+              maxTokens: args.maxTokens,
+              topK: args.topK,
+            },
+            embedder,
+          );
+          if (args.json) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else if (res.text) {
+            io.stdout(res.text);
+          }
+          return 0;
+        } finally {
+          idx.close();
+        }
       }
 
       case "reindex": {
@@ -715,27 +787,82 @@ export async function runCli(
         }
         const cfg = await store.getConfig();
         const llmCfg = cfg.models.consolidate ?? cfg.models.extract;
-        const llm =
-          llmCfg && llmCfg.provider !== "host"
-            ? createLlmClient(llmCfg)
-            : undefined;
+        const llm = args.noLlm
+          ? undefined
+          : llmCfg?.provider === "host"
+            ? createHostCliLlmClient({ runners: llmCfg.runners })
+            : llmCfg
+              ? createLlmClient(llmCfg)
+              : undefined;
         const embedder = cfg.models.embed
           ? createEmbeddingProvider(cfg.models.embed)
           : undefined;
+        const mode = args.weekly ? "weekly" : args.daily ? "daily" : "default";
         const idx = ZhiIndex.openForStore(store);
         try {
-          const report = await consolidate(store, idx, { llm, embedder });
+          const report = await consolidate(store, idx, { mode, llm, embedder });
           if (args.json) {
             io.stdout(JSON.stringify(report, null, 2));
           } else {
             io.stdout(
-              `Consolidated ${report.processedInboxFiles} inbox file(s): archived=${report.archivedRawIds.length}, written=${report.writtenPaths.length}, conflicts=${report.conflictPaths.length}, retired=${report.retiredExpired.length}.`,
+              `Consolidated (${report.mode}) ${report.processedInboxFiles} inbox file(s): archived=${report.archivedRawIds.length}, written=${report.writtenPaths.length}, promoted=${report.autoPromotedPreferences.length}, conflicts=${report.conflictPaths.length}, retired=${report.retiredExpired.length}.`,
             );
           }
           return 0;
         } finally {
           idx.close();
         }
+      }
+
+      case "schedule": {
+        const sub = args.positionals[0] ?? "status";
+        const cfg = await store.getConfig();
+        const repoRoot =
+          process.env.ZHI_REPO_ROOT ??
+          path.resolve(import.meta.dir, "../../..");
+
+        if (sub === "install") {
+          const res = await installSchedule({
+            homeDir: store.storage.location,
+            repoRoot,
+            dailyHour: args.dailyHour ?? cfg.loop.daily_hour,
+            weeklyDay: args.weeklyDay ?? cfg.loop.weekly_day,
+          });
+          if (args.json) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(`Installed launchd schedules (${res.loaded ? "loaded" : "written"}):`);
+            io.stdout(`  daily:  ${res.dailySchedule} -> ${res.dailyPlist}`);
+            io.stdout(`  weekly: ${res.weeklySchedule} -> ${res.weeklyPlist}`);
+          }
+          return 0;
+        }
+
+        if (sub === "uninstall") {
+          const res = await uninstallSchedule();
+          if (args.json) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else {
+            io.stdout(
+              res.removed.length > 0
+                ? `Uninstalled schedules: ${res.removed.join(", ")}`
+                : "No zhi launchd schedules were installed.",
+            );
+          }
+          return 0;
+        }
+
+        const st = await getScheduleStatus();
+        if (args.json) {
+          io.stdout(JSON.stringify(st, null, 2));
+        } else {
+          io.stdout(`Daily schedule:  ${st.dailyInstalled ? "installed" : "not installed"} (${st.dailyPlist})`);
+          io.stdout(`Weekly schedule: ${st.weeklyInstalled ? "installed" : "not installed"} (${st.weeklyPlist})`);
+          if (st.launchdJobs.length > 0) {
+            io.stdout(`Active launchd jobs:\n  ${st.launchdJobs.join("\n  ")}`);
+          }
+        }
+        return 0;
       }
 
       case "lint": {

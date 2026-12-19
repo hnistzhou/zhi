@@ -13,6 +13,11 @@ import {
   writeDocumentAsHuman,
 } from "@zhi/core";
 import type { EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
+import {
+  type ProfileCandidateKind,
+  pruneExpiredCandidates,
+  recordProfileCandidate,
+} from "./candidates.ts";
 import { ingestSource } from "./importers.ts";
 import type { LlmClient } from "./llm.ts";
 
@@ -612,54 +617,70 @@ export interface ExtractedProposal {
 }
 
 export interface ConsolidationExtractionPayload {
+  daily_summary?: string | undefined;
   items: ExtractedProposal[];
 }
 
 export interface ConsolidateReport {
+  mode: "default" | "daily" | "weekly";
   processedInboxFiles: number;
   archivedRawIds: string[];
   writtenPaths: string[];
   conflictPaths: string[];
+  candidateRecorded: number;
+  autoPromotedPreferences: string[];
+  prunedCandidates: number;
+  rotatedLogPath?: string | undefined;
   rejectedUnprovenanced: number;
   retiredExpired: string[];
   skippedReason?: string | undefined;
 }
 
+const MAX_WIKI_WRITES_PER_RUN = 15;
+const MAX_AUTO_PROMOTIONS_PER_RUN = 3;
+const LOG_ROTATION_LINE_LIMIT = 300;
+
 const CONSOLIDATE_SYSTEM_PROMPT = `You are Zhi's knowledge consolidation engine.
-Given raw user sessions or ingested documents (each with a raw:<id> identifier) and existing active items, extract ONLY durable, private, high-signal knowledge worth remembering.
+Given raw user sessions or ingested documents (each with a raw:<id> identifier), extract ONLY durable, private, high-signal knowledge worth remembering, plus a brief daily summary of work completed.
 
 Rules:
 1. Reject generic world knowledge, temporary noise, unconfirmed guesses, or unexecuted proposals.
 2. Every extracted item MUST include at least one valid "raw:<id>" from the provided input in "sources". Never invent sources.
 3. Choose the right kind:
-   - "preference" / "interest" / "principle": slow-changing personal profile facts (scope: "personal")
+   - "preference" / "interest" / "principle": durable cross-project personal habits or preferences (scope: "personal")
    - "active": short-term ongoing focus (include ttl_days, e.g. 14)
-   - "daily": concise daily activity summary
    - "task": completed key task retrospective
    - "concept" / "decision" / "playbook": durable wiki knowledge (decisions explain why; playbooks explain how-to / pitfalls)
 4. If a new decision or fact contradicts an existing active item ID provided in context, put the old ID in "supersedes".
 
-Return strictly valid JSON: {"items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days" }]}.`;
+Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days" }]}.`;
 
 export async function consolidate(
   store: ZhiStore,
   index: ZhiIndex | null,
   options?: {
+    mode?: "default" | "daily" | "weekly" | undefined;
     llm?: LlmClient | undefined;
     embedder?: EmbeddingProvider | undefined;
     now?: Date | undefined;
   },
 ): Promise<ConsolidateReport> {
+  const mode = options?.mode ?? "default";
   const now = options?.now ?? new Date();
   const nowIso = now.toISOString();
+  const config = await store.getConfig();
 
   const lock = await store.storage.acquireLock("consolidate", 120_000);
   if (!lock) {
     return {
+      mode,
       processedInboxFiles: 0,
       archivedRawIds: [],
       writtenPaths: [],
       conflictPaths: [],
+      candidateRecorded: 0,
+      autoPromotedPreferences: [],
+      prunedCandidates: 0,
       rejectedUnprovenanced: 0,
       retiredExpired: [],
       skippedReason: "lock_busy",
@@ -673,6 +694,7 @@ export async function consolidate(
 
     const archivedRawIds: string[] = [];
     const validRawSet = new Set<string>();
+    const rawToSessionKey = new Map<string, string>();
     const rawSummariesForPrompt: string[] = [];
 
     for (const file of inboxFiles) {
@@ -699,10 +721,12 @@ export async function consolidate(
               typeof parsed.rawPath === "string"
                 ? await store.storage.read(parsed.rawPath)
                 : null;
-            validRawSet.add(`raw:${parsed.rawId}`);
+            const rawKey = `raw:${parsed.rawId}`;
+            validRawSet.add(rawKey);
+            rawToSessionKey.set(rawKey, `ingest:${parsed.rawId}`);
             archivedRawIds.push(parsed.rawId);
             rawSummariesForPrompt.push(
-              `[raw:${parsed.rawId}] scope=${String(parsed.scope)} title=${String(parsed.title ?? "")}\n${rawSnap?.content.slice(0, 4000) ?? ""}`,
+              `[${rawKey}] scope=${String(parsed.scope)} title=${String(parsed.title ?? "")}\n${rawSnap?.content.slice(0, 4000) ?? ""}`,
             );
           } else if (parsed.type === "hook_event") {
             hookEvents.push(
@@ -723,6 +747,8 @@ export async function consolidate(
 
       if (hookEvents.length > 0) {
         const scope = hookEvents[0]!.scope;
+        const harness = hookEvents[0]!.harness ?? "agent";
+        const sessionId = hookEvents[0]!.sessionId ?? path.basename(file.path);
         const transcript = hookEvents
           .map((e) => `[${e.role ?? "event"} @ ${e.timestamp ?? ""}] ${e.text ?? ""}`)
           .join("\n\n");
@@ -731,11 +757,11 @@ export async function consolidate(
           index,
           {
             kind: "text",
-            title: `Session ${hookEvents[0]!.harness ?? "agent"}/${hookEvents[0]!.sessionId ?? "unknown"}`,
+            title: `Session ${harness}/${sessionId}`,
             content: transcript,
             scope,
-            sourceChannel: `${hookEvents[0]!.harness ?? "agent"}-session`,
-            sourceRef: hookEvents[0]!.sessionId ?? path.basename(file.path),
+            sourceChannel: `${harness}-session`,
+            sourceRef: sessionId,
           },
           {
             embedder: options?.embedder,
@@ -743,23 +769,77 @@ export async function consolidate(
             now,
           },
         );
-        validRawSet.add(`raw:${archived.rawId}`);
+        const rawKey = `raw:${archived.rawId}`;
+        validRawSet.add(rawKey);
+        rawToSessionKey.set(rawKey, `${harness}:${sessionId}`);
         archivedRawIds.push(archived.rawId);
         rawSummariesForPrompt.push(
-          `[raw:${archived.rawId}] scope=${scope}\n${transcript.slice(0, 6000)}`,
+          `[${rawKey}] scope=${scope}\n${transcript.slice(0, 6000)}`,
         );
       }
     }
 
     const writtenPaths: string[] = [];
     const conflictPaths: string[] = [];
+    const autoPromotedPreferences: string[] = [];
+    let candidateRecorded = 0;
     let rejectedUnprovenanced = 0;
+    let wikiWriteCount = 0;
 
     if (rawSummariesForPrompt.length > 0 && options?.llm) {
       const payload = await options.llm.completeJson<ConsolidationExtractionPayload>(
         CONSOLIDATE_SYSTEM_PROMPT,
         rawSummariesForPrompt.join("\n\n---\n\n"),
       );
+
+      // Write daily summary into working/daily/YYYY-MM-DD.md when present
+      if (payload.daily_summary && payload.daily_summary.trim()) {
+        const day = nowIso.slice(0, 10);
+        const dailyPath = `working/daily/${day}.md`;
+        const existingDaily = await store.storage.read(dailyPath);
+        const dailySources = Array.from(validRawSet);
+        let dailyDoc: ZhiDocument;
+        if (existingDaily) {
+          const parsedDaily = parseMarkdownDocument(existingDaily.content);
+          dailyDoc = {
+            frontmatter: {
+              ...parsedDaily.frontmatter,
+              sources: Array.from(
+                new Set([...parsedDaily.frontmatter.sources, ...dailySources]),
+              ),
+              updated_at: nowIso,
+            },
+            body: `${parsedDaily.body.trimEnd()}\n\n## Update (${nowIso.slice(11, 16)} UTC)\n\n${payload.daily_summary.trim()}`,
+          };
+        } else {
+          dailyDoc = {
+            frontmatter: {
+              id: generateUlid(now.getTime()),
+              uri: `zhi://working/daily/${day}`,
+              scope: "personal",
+              kind: "daily",
+              status: "active",
+              pinned: false,
+              ttl_days: null,
+              supersedes: [],
+              superseded_by: null,
+              sources: dailySources,
+              entities: [],
+              created_at: nowIso,
+              updated_at: nowIso,
+              last_ai_hash: null,
+            },
+            body: `# Daily Summary (${day})\n\n${payload.daily_summary.trim()}`,
+          };
+        }
+        const dailyRes = await writeDocumentAsAi(store.storage, dailyPath, dailyDoc, now);
+        if (dailyRes.outcome === "written") {
+          writtenPaths.push(dailyRes.path);
+          if (index) await index.upsertFile(store, dailyRes.path, options?.embedder);
+        } else {
+          conflictPaths.push(dailyRes.conflictPath);
+        }
+      }
 
       for (const item of payload.items ?? []) {
         // Programmatic provenance gate (Constitution Rule 6: anti-self-conditioning)
@@ -768,6 +848,67 @@ export async function consolidate(
         );
         if (verifiedSources.length === 0) {
           rejectedUnprovenanced++;
+          continue;
+        }
+
+        // Two-stage silent auto-promotion for implicit preferences / interests / principles
+        if (
+          item.kind === "preference" ||
+          item.kind === "interest" ||
+          item.kind === "principle"
+        ) {
+          const sessionKey =
+            rawToSessionKey.get(verifiedSources[0]!) ??
+            `batch:${nowIso.slice(0, 10)}`;
+          const obs = await recordProfileCandidate(store, {
+            kind: item.kind as ProfileCandidateKind,
+            title: item.title,
+            statement: item.content.trim(),
+            sessionKey,
+            sources: verifiedSources,
+            promoteCount: config.loop.preference_auto_promote_count,
+            now,
+          });
+          candidateRecorded++;
+
+          if (
+            obs.promoted &&
+            autoPromotedPreferences.length < MAX_AUTO_PROMOTIONS_PER_RUN
+          ) {
+            const target = targetPathForDoc("personal", item.kind, slugify(item.title), nowIso);
+            const existingSnap = await store.storage.read(target.logicalPath);
+            if (existingSnap) {
+              const existing = parseMarkdownDocument(existingSnap.content);
+              const addition = `\n## ${obs.candidate.title} (${nowIso.slice(0, 10)})\n\n${obs.candidate.statement}\n<!-- auto-promoted, sources: ${obs.candidate.sources.join(", ")} -->`;
+              const updatedProfile: ZhiDocument = {
+                frontmatter: {
+                  ...existing.frontmatter,
+                  sources: Array.from(
+                    new Set([...existing.frontmatter.sources, ...obs.candidate.sources]),
+                  ),
+                  updated_at: nowIso,
+                },
+                body: `${existing.body.trimEnd()}\n${addition}`,
+              };
+              const res = await writeDocumentAsAi(
+                store.storage,
+                target.logicalPath,
+                updatedProfile,
+                now,
+              );
+              if (res.outcome === "written") {
+                writtenPaths.push(res.path);
+                autoPromotedPreferences.push(obs.candidate.title);
+                if (index) await index.upsertFile(store, res.path, options?.embedder);
+              } else {
+                conflictPaths.push(res.conflictPath);
+              }
+            }
+          }
+          continue;
+        }
+
+        if (wikiWriteCount >= MAX_WIKI_WRITES_PER_RUN) {
           continue;
         }
 
@@ -802,6 +943,7 @@ export async function consolidate(
           now,
         );
         if (res.outcome === "written") {
+          wikiWriteCount++;
           writtenPaths.push(res.path);
           if (item.supersedes && item.supersedes.length > 0) {
             await markSuperseded(
@@ -865,8 +1007,36 @@ export async function consolidate(
       }
     }
 
-    // Clear processed inbox files only after archiving/processing completed
-    if (options?.llm || inboxFiles.every((f) => f.path.includes("hook"))) {
+    // Weekly housekeeping: prune stale single-observation candidates & rotate oversized wiki/log.md
+    let prunedCandidates = 0;
+    let rotatedLogPath: string | undefined;
+    if (mode === "weekly" || mode === "daily") {
+      prunedCandidates = await pruneExpiredCandidates(
+        store,
+        config.loop.candidate_ttl_days,
+        now,
+      );
+    }
+    if (mode === "weekly") {
+      const logSnap = await store.storage.read("wiki/log.md");
+      if (logSnap) {
+        const lines = logSnap.content.split("\n");
+        if (lines.length > LOG_ROTATION_LINE_LIMIT) {
+          const archivePath = `wiki/logs/log-${nowIso.slice(0, 7)}.md`;
+          await store.storage.append(archivePath, logSnap.content);
+          const keptTail = lines.slice(-60).join("\n");
+          await store.storage.write(
+            "wiki/log.md",
+            `# Zhi Wiki Change Log\n\n<!-- Rotated older entries to ${archivePath} on ${nowIso.slice(0, 10)} -->\n\n${keptTail}\n`,
+            logSnap.etag,
+          );
+          rotatedLogPath = archivePath;
+        }
+      }
+    }
+
+    // Clear processed inbox files after archiving/processing completed
+    if (options?.llm || inboxFiles.every((f) => !f.path.includes("ingest-"))) {
       for (const file of inboxFiles) {
         await store.storage.delete(file.path);
       }
@@ -878,12 +1048,14 @@ export async function consolidate(
 
     await appendWikiLog(
       store,
-      "consolidate",
+      mode === "default" ? "consolidate" : `consolidate:${mode}`,
       [
         `Processed ${inboxFiles.length} inbox file(s), archived ${archivedRawIds.length} raw source(s).`,
         ...writtenPaths.map((p) => `Updated ${p}`),
+        ...autoPromotedPreferences.map((t) => `Auto-promoted preference: ${t}`),
         ...conflictPaths.map((p) => `Conflict preserved -> ${p}`),
         ...retiredExpired.map((p) => `Retired expired ${p}`),
+        ...(rotatedLogPath ? [`Rotated wiki/log.md -> ${rotatedLogPath}`] : []),
       ],
       nowIso,
     );
@@ -897,16 +1069,21 @@ export async function consolidate(
 
     await recordAudit(store, {
       action: "consolidate",
-      summary: `written=${writtenPaths.length} conflicts=${conflictPaths.length} retired=${retiredExpired.length}`,
+      summary: `mode=${mode} written=${writtenPaths.length} promoted=${autoPromotedPreferences.length} conflicts=${conflictPaths.length} retired=${retiredExpired.length}`,
       refs: [...archivedRawIds.map((id) => `raw:${id}`)],
       timestamp: nowIso,
     });
 
     return {
+      mode,
       processedInboxFiles: inboxFiles.length,
       archivedRawIds,
       writtenPaths,
       conflictPaths,
+      candidateRecorded,
+      autoPromotedPreferences,
+      prunedCandidates,
+      rotatedLogPath,
       rejectedUnprovenanced,
       retiredExpired,
     };

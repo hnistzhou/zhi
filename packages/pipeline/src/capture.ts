@@ -32,6 +32,14 @@ export async function captureHookEvent(
   event: HookCaptureEvent,
 ): Promise<HookCaptureResult> {
   try {
+    // Hard anti-recursion guard (Spec 02 §4.2): never capture events emitted by zhi's own headless runners
+    if (
+      process.env.ZHI_CAPTURE_DISABLED === "1" ||
+      process.env.ZHI_CAPTURE_DISABLED === "true"
+    ) {
+      return { captured: false, skippedReason: "capture_disabled_env" };
+    }
+
     if (!(await store.isInitialized())) {
       return { captured: false, skippedReason: "store_not_initialized" };
     }

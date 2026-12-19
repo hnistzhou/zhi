@@ -9,6 +9,7 @@ import type {
   ReindexReport,
   ZhiIndex,
 } from "@zhi/index-sqlite";
+import { DEFAULT_HOST_RUNNERS } from "./host-runner.ts";
 import { createEmbeddingProvider } from "./llm.ts";
 
 export interface OllamaProbeResult {
@@ -31,6 +32,7 @@ export const HOST_MODEL_CONFIG: ModelEndpointConfig = {
   base_url: "",
   model: "host-default",
   api_key_env: "",
+  runners: [...DEFAULT_HOST_RUNNERS],
 };
 
 export async function probeOllama(

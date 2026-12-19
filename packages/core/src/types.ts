@@ -70,6 +70,17 @@ export interface ModelEndpointConfig {
   base_url: string;
   model: string;
   api_key_env: string;
+  runners?: string[] | undefined;
+}
+
+export interface LoopConfig {
+  first_turn_prerecall: boolean;
+  prerecall_min_score: number;
+  prerecall_max_tokens: number;
+  preference_auto_promote_count: number;
+  candidate_ttl_days: number;
+  daily_hour: number;
+  weekly_day: number;
 }
 
 export interface ZhiConfig {
@@ -87,6 +98,7 @@ export interface ZhiConfig {
   capture: {
     enabled: boolean;
   };
+  loop: LoopConfig;
 }
 
 export interface ZhiState {
