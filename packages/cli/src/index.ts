@@ -1,4 +1,12 @@
-import { ZhiStore, resolveSpaceFromCwd } from "@zhi/core";
+import {
+  type DocumentKind,
+  type ScopeRef,
+  ZhiStore,
+  isDocumentKind,
+  isValidScope,
+  resolveSpaceFromCwd,
+} from "@zhi/core";
+import { ZhiIndex } from "@zhi/index-sqlite";
 
 export interface CliIo {
   stdout(line: string): void;
@@ -22,6 +30,9 @@ Commands:
   pause [--reason <msg>]  Pause automatic capture
   resume                  Resume automatic capture
   space [dir]             Show resolved logical space scope for a directory
+  reindex                 Rebuild derived SQLite index (BM25 + vectors + graph)
+  search <query>          Hybrid search across memories and wiki
+  read <id|uri|path>      Read full document details and graph links
   help                    Show this help
 
 Global Options:
@@ -35,6 +46,11 @@ interface ParsedArgs {
   home: string | undefined;
   json: boolean;
   reason: string | undefined;
+  scope: string | undefined;
+  kind: string | undefined;
+  topK: number | undefined;
+  includeHistory: boolean;
+  includeRaw: boolean;
   help: boolean;
 }
 
@@ -44,6 +60,11 @@ function parseArgs(argv: string[]): ParsedArgs {
   let home: string | undefined;
   let json = false;
   let reason: string | undefined;
+  let scope: string | undefined;
+  let kind: string | undefined;
+  let topK: number | undefined;
+  let includeHistory = false;
+  let includeRaw = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -52,6 +73,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       help = true;
     } else if (arg === "--json") {
       json = true;
+    } else if (arg === "--history" || arg === "--include-history") {
+      includeHistory = true;
+    } else if (arg === "--raw" || arg === "--include-raw") {
+      includeRaw = true;
     } else if (arg === "--home") {
       home = argv[++i];
     } else if (arg.startsWith("--home=")) {
@@ -60,6 +85,20 @@ function parseArgs(argv: string[]): ParsedArgs {
       reason = argv[++i];
     } else if (arg.startsWith("--reason=")) {
       reason = arg.slice("--reason=".length);
+    } else if (arg === "--scope") {
+      scope = argv[++i];
+    } else if (arg.startsWith("--scope=")) {
+      scope = arg.slice("--scope=".length);
+    } else if (arg === "--kind") {
+      kind = argv[++i];
+    } else if (arg.startsWith("--kind=")) {
+      kind = arg.slice("--kind=".length);
+    } else if (arg === "--top-k") {
+      const n = Number(argv[++i]);
+      if (Number.isInteger(n) && n > 0) topK = n;
+    } else if (arg.startsWith("--top-k=")) {
+      const n = Number(arg.slice("--top-k=".length));
+      if (Number.isInteger(n) && n > 0) topK = n;
     } else if (!command && !arg.startsWith("-")) {
       command = arg;
     } else {
@@ -67,7 +106,19 @@ function parseArgs(argv: string[]): ParsedArgs {
     }
   }
 
-  return { command, positionals, home, json, reason, help };
+  return {
+    command,
+    positionals,
+    home,
+    json,
+    reason,
+    scope,
+    kind,
+    topK,
+    includeHistory,
+    includeRaw,
+    help,
+  };
 }
 
 export async function runCli(
@@ -183,6 +234,123 @@ export async function runCli(
           io.stdout(scope);
         }
         return 0;
+      }
+
+      case "reindex": {
+        if (!(await store.isInitialized())) {
+          io.stderr(`Store not initialized at ${store.storage.location}; run "zhi init" first.`);
+          return 1;
+        }
+        const idx = ZhiIndex.openForStore(store);
+        try {
+          const report = await idx.reindex(store);
+          if (args.json) {
+            io.stdout(JSON.stringify(report, null, 2));
+          } else {
+            io.stdout(
+              `Reindexed ${report.indexedDocuments} docs (${report.indexedChunks} chunks, ${report.indexedRelations} relations) in ${report.durationMs}ms.`,
+            );
+            if (report.skippedFiles.length > 0) {
+              io.stdout(`Skipped (${report.skippedFiles.length}): ${report.skippedFiles.join(", ")}`);
+            }
+          }
+          return 0;
+        } finally {
+          idx.close();
+        }
+      }
+
+      case "search": {
+        const query = args.positionals.join(" ").trim();
+        if (!query) {
+          io.stderr('Usage: zhi search <query> [--scope ...] [--kind ...] [--top-k N] [--history]');
+          return 1;
+        }
+        let scopeFilter: ScopeRef | undefined;
+        if (args.scope) {
+          if (!isValidScope(args.scope)) {
+            io.stderr(`Invalid scope: ${args.scope}`);
+            return 1;
+          }
+          scopeFilter = args.scope;
+        }
+        let kindFilter: DocumentKind | undefined;
+        if (args.kind) {
+          if (!isDocumentKind(args.kind)) {
+            io.stderr(`Invalid kind: ${args.kind}`);
+            return 1;
+          }
+          kindFilter = args.kind;
+        }
+
+        const idx = ZhiIndex.openForStore(store);
+        try {
+          if (idx.stats().documents === 0 && (await store.isInitialized())) {
+            await idx.reindex(store);
+          }
+          const result = await idx.search({
+            query,
+            scope: scopeFilter,
+            currentSpace: resolveSpaceFromCwd(process.cwd()),
+            kind: kindFilter,
+            topK: args.topK,
+            includeHistory: args.includeHistory,
+            includeRaw: args.includeRaw,
+          });
+
+          if (args.json) {
+            io.stdout(JSON.stringify(result, null, 2));
+          } else {
+            io.stdout(result.notice);
+            if (result.hits.length === 0) {
+              io.stdout("No matching memories or knowledge found.");
+            } else {
+              for (let i = 0; i < result.hits.length; i++) {
+                const h = result.hits[i]!;
+                io.stdout(
+                  `${i + 1}. [${h.kind}/${h.status}] ${h.title} (${h.uri}) via=${h.matchedVia.join("+")}`,
+                );
+                if (h.snippet) io.stdout(`   ${h.snippet}`);
+                io.stdout(`   id=${h.id} scope=${h.scope} updated=${h.updatedAt}`);
+              }
+            }
+          }
+          return 0;
+        } finally {
+          idx.close();
+        }
+      }
+
+      case "read": {
+        const target = args.positionals[0]?.trim();
+        if (!target) {
+          io.stderr("Usage: zhi read <id|uri|path>");
+          return 1;
+        }
+        const idx = ZhiIndex.openForStore(store);
+        try {
+          if (idx.stats().documents === 0 && (await store.isInitialized())) {
+            await idx.reindex(store);
+          }
+          const doc = idx.readDocument(target);
+          if (!doc) {
+            io.stderr(`Document not found: ${target}`);
+            return 1;
+          }
+          if (args.json) {
+            io.stdout(JSON.stringify(doc, null, 2));
+          } else {
+            io.stdout(`# ${doc.title}`);
+            io.stdout(`id=${doc.id} uri=${doc.uri} scope=${doc.scope} kind=${doc.kind} status=${doc.status}`);
+            if (doc.sources.length > 0) io.stdout(`sources=${doc.sources.join(", ")}`);
+            if (doc.outgoingLinks.length > 0) io.stdout(`links=${doc.outgoingLinks.join(", ")}`);
+            io.stdout("");
+            io.stdout(doc.body);
+          }
+          return 0;
+        } finally {
+          idx.close();
+        }
       }
 
       default:

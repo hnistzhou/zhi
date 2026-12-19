@@ -17,6 +17,7 @@
       },
       "dependencies": {
         "@zhi/core": "workspace:*",
+        "@zhi/index-sqlite": "workspace:*",
       },
     },
     "packages/core": {
@@ -24,6 +25,13 @@
       "version": "0.1.0",
       "dependencies": {
         "yaml": "^2.7.0",
+      },
+    },
+    "packages/index-sqlite": {
+      "name": "@zhi/index-sqlite",
+      "version": "0.1.0",
+      "dependencies": {
+        "@zhi/core": "workspace:*",
       },
     },
   },
@@ -35,6 +43,8 @@
     "@zhi/cli": ["@zhi/cli@workspace:packages/cli"],
 
     "@zhi/core": ["@zhi/core@workspace:packages/core"],
+
+    "@zhi/index-sqlite": ["@zhi/index-sqlite@workspace:packages/index-sqlite"],
 
     "bun-types": ["bun-types@1.3.14", "https://registry.npmmirror.com/bun-types/-/bun-types-1.3.14.tgz", { "dependencies": { "@types/node": "*" } }, "sha512-4N0ig0fEomHt5R0KCFWjovxow98rIoRwKolrYdCcknNwMekCXRnWEUvgu5soYV8QXtVsrUD8B95MBOZGPvr6KQ=="],
 

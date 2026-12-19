@@ -10,6 +10,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@zhi/core": "workspace:*"
+    "@zhi/core": "workspace:*",
+    "@zhi/index-sqlite": "workspace:*"
   }
 }
