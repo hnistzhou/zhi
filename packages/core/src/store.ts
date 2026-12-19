@@ -323,6 +323,10 @@ export class ZhiStore {
     };
   }
 
+  async saveConfig(config: ZhiConfig): Promise<void> {
+    await this.storage.write("config.yaml", YAML.stringify(config));
+  }
+
   async getState(): Promise<ZhiState> {
     const snap = await this.storage.read("state.json");
     if (!snap) return structuredClone(DEFAULT_STATE);
@@ -479,18 +483,27 @@ export class ZhiStore {
 
     // Check model config readiness
     if (config) {
+      const describeRole = (
+        role: string,
+        cfg: ZhiConfig["models"]["extract"],
+      ): string | null => {
+        if (!cfg) return null;
+        return cfg.provider === "host"
+          ? `${role}=host`
+          : `${role}=${cfg.provider}/${cfg.model}`;
+      };
       const configured = [
-        config.models.extract ? "extract" : null,
-        config.models.consolidate ? "consolidate" : null,
-        config.models.embed ? "embed" : null,
-      ].filter(Boolean);
+        describeRole("extract", config.models.extract),
+        describeRole("consolidate", config.models.consolidate),
+        describeRole("embed", config.models.embed),
+      ].filter((v): v is string => v !== null);
       checks.push({
         name: "models_configured",
         status: configured.length === 3 ? "ok" : "warn",
         detail:
           configured.length === 3
-            ? "All model roles configured (extract, consolidate, embed)"
-            : `Configured: [${configured.join(", ") || "none"}]; configure models in config.yaml for full extraction & RAG`,
+            ? configured.join(", ")
+            : `Configured: [${configured.join(", ") || "none"}]; run "zhi setup" to configure models and build vectors`,
       });
     }
 

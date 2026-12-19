@@ -66,7 +66,7 @@ export interface RawDocument {
 }
 
 export interface ModelEndpointConfig {
-  provider: "openai-compatible" | "anthropic" | "ollama";
+  provider: "host" | "openai-compatible" | "anthropic" | "ollama";
   base_url: string;
   model: string;
   api_key_env: string;

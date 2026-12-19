@@ -369,7 +369,17 @@ export async function callMcpTool(
       case "zhi_status": {
         const action = typeof args.action === "string" ? args.action : "status";
         if (action === "doctor") {
-          return textResult(await ctx.store.doctor());
+          const report = await ctx.store.doctor();
+          const st = ctx.index.stats();
+          const derivedCheck = report.checks.find((c) => c.name === "derived_index");
+          if (derivedCheck && st.documents > 0) {
+            derivedCheck.detail = `index/zhi.sqlite ready (docs=${st.documents}, chunks=${st.chunks}, embeddings=${st.embeddings}, relations=${st.relations})`;
+            if (st.embeddings === 0) {
+              derivedCheck.status = "warn";
+              derivedCheck.detail += '; run "zhi setup" or "zhi reindex" to build vectors';
+            }
+          }
+          return textResult(report);
         }
         if (action === "audit") {
           const limit = typeof args.limit === "number" ? args.limit : 20;

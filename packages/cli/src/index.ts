@@ -20,6 +20,7 @@ import {
   readAudit,
   recordAudit,
   rememberItem,
+  setupStore,
 } from "@zhi/pipeline";
 
 export interface CliIo {
@@ -50,6 +51,7 @@ Usage:
 
 Commands:
   init                      Initialize ~/.zhi (or --home / ZHI_HOME) store
+  setup                     Configure models (host LLM + Ollama/BYOK embed) and build vectors
   status                    Show store counts, capture state, and model status
   doctor                    Validate store config, state, frontmatter, and conflicts
   pause [--reason <msg>]    Pause automatic capture
@@ -86,6 +88,9 @@ interface ParsedArgs {
   text: string | undefined;
   harness: string | undefined;
   cwd: string | undefined;
+  embedModel: string | undefined;
+  ollamaUrl: string | undefined;
+  skipReindex: boolean;
   supersedes: string[];
   entities: string[];
   topK: number | undefined;
@@ -110,6 +115,9 @@ function parseArgs(argv: string[]): ParsedArgs {
   let text: string | undefined;
   let harness: string | undefined;
   let cwd: string | undefined;
+  let embedModel: string | undefined;
+  let ollamaUrl: string | undefined;
+  let skipReindex = false;
   const supersedes: string[] = [];
   const entities: string[] = [];
   let topK: number | undefined;
@@ -141,6 +149,12 @@ function parseArgs(argv: string[]): ParsedArgs {
       hard = true;
     } else if (arg === "--pinned") {
       pinned = true;
+    } else if (arg === "--skip-reindex") {
+      skipReindex = true;
+    } else if (arg === "--embed-model" || arg.startsWith("--embed-model=")) {
+      [embedModel, i] = takeValue(arg, "--embed-model", i);
+    } else if (arg === "--ollama-url" || arg.startsWith("--ollama-url=")) {
+      [ollamaUrl, i] = takeValue(arg, "--ollama-url", i);
     } else if (arg === "--home" || arg.startsWith("--home=")) {
       [home, i] = takeValue(arg, "--home", i);
     } else if (arg === "--reason" || arg.startsWith("--reason=")) {
@@ -199,6 +213,9 @@ function parseArgs(argv: string[]): ParsedArgs {
     text,
     harness,
     cwd,
+    embedModel,
+    ollamaUrl,
+    skipReindex,
     supersedes,
     entities,
     topK,
@@ -306,8 +323,59 @@ export async function runCli(
         return 0;
       }
 
+      case "setup": {
+        const idx = ZhiIndex.openForStore(store);
+        try {
+          const report = await setupStore(store, idx, {
+            embedModel: args.embedModel,
+            ollamaUrl: args.ollamaUrl,
+            skipReindex: args.skipReindex,
+          });
+          if (args.json) {
+            io.stdout(JSON.stringify(report, null, 2));
+          } else {
+            io.stdout(`Setup complete for ${report.location}`);
+            io.stdout(
+              `  extract:     ${report.config.models.extract?.provider ?? "unset"}${report.config.models.extract?.provider === "host" ? "" : `/${report.config.models.extract?.model ?? ""}`}`,
+            );
+            io.stdout(
+              `  consolidate: ${report.config.models.consolidate?.provider ?? "unset"}${report.config.models.consolidate?.provider === "host" ? "" : `/${report.config.models.consolidate?.model ?? ""}`}`,
+            );
+            io.stdout(
+              `  embed:       ${report.config.models.embed ? `${report.config.models.embed.provider}/${report.config.models.embed.model} (${report.embeddingDimensions ?? "?"}d)` : "unset (Ollama unreachable or no embed model pulled)"}`,
+            );
+            if (report.reindex) {
+              io.stdout(
+                `  reindex:     ${report.reindex.indexedDocuments} docs, ${report.reindex.indexedChunks} chunks, ${report.reindex.indexedEmbeddings} embeddings (${report.reindex.durationMs}ms)`,
+              );
+            }
+          }
+          return report.doctor.ok ? 0 : 1;
+        } finally {
+          idx.close();
+        }
+      }
+
       case "doctor": {
         const report = await store.doctor();
+        if (await store.storage.exists("index/zhi.sqlite")) {
+          const idx = ZhiIndex.openForStore(store);
+          try {
+            const st = idx.stats();
+            const derivedCheck = report.checks.find(
+              (c) => c.name === "derived_index",
+            );
+            if (derivedCheck) {
+              derivedCheck.detail = `index/zhi.sqlite ready (docs=${st.documents}, chunks=${st.chunks}, embeddings=${st.embeddings}, relations=${st.relations})`;
+              if (st.documents > 0 && st.embeddings === 0) {
+                derivedCheck.status = "warn";
+                derivedCheck.detail += '; run "zhi setup" or "zhi reindex" to build vectors';
+              }
+            }
+          } finally {
+            idx.close();
+          }
+        }
         if (args.json) {
           io.stdout(JSON.stringify(report, null, 2));
         } else {
@@ -647,7 +715,10 @@ export async function runCli(
         }
         const cfg = await store.getConfig();
         const llmCfg = cfg.models.consolidate ?? cfg.models.extract;
-        const llm = llmCfg ? createLlmClient(llmCfg) : undefined;
+        const llm =
+          llmCfg && llmCfg.provider !== "host"
+            ? createLlmClient(llmCfg)
+            : undefined;
         const embedder = cfg.models.embed
           ? createEmbeddingProvider(cfg.models.embed)
           : undefined;

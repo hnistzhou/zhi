@@ -18,6 +18,11 @@ function extractJsonPayload(raw: string): string {
 }
 
 export function createLlmClient(cfg: ModelEndpointConfig): LlmClient {
+  if (cfg.provider === "host") {
+    throw new Error(
+      'Model role uses provider="host"; delegate extraction/consolidation to the active host agent (e.g. zhi consolidate --prepare / --apply).',
+    );
+  }
   return {
     async completeJson<T>(systemPrompt: string, userPrompt: string): Promise<T> {
       const apiKey = resolveApiKey(cfg);
@@ -110,10 +115,30 @@ export function createEmbeddingProvider(
 ): EmbeddingProvider {
   return {
     async embed(texts: string[]): Promise<EmbeddingBatchResult> {
+      if (texts.length === 0) {
+        return { model: cfg.model, vectors: [] };
+      }
       const apiKey = resolveApiKey(cfg);
       const base = cfg.base_url.replace(/\/+$/, "");
 
       if (cfg.provider === "ollama") {
+        // Prefer modern batch endpoint /api/embed; fall back to legacy /api/embeddings
+        const batchResp = await fetch(`${base}/api/embed`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: cfg.model, input: texts }),
+          signal: AbortSignal.timeout(60_000),
+        });
+        if (batchResp.ok) {
+          const data = (await batchResp.json()) as { embeddings?: number[][] };
+          if (Array.isArray(data.embeddings) && data.embeddings.length === texts.length) {
+            return {
+              model: cfg.model,
+              vectors: data.embeddings.map((e) => Float32Array.from(e)),
+            };
+          }
+        }
+
         const vectors: Float32Array[] = [];
         for (const text of texts) {
           const resp = await fetch(`${base}/api/embeddings`, {
@@ -123,7 +148,7 @@ export function createEmbeddingProvider(
             signal: AbortSignal.timeout(30_000),
           });
           if (!resp.ok) {
-            throw new Error(`Ollama embed error (${resp.status})`);
+            throw new Error(`Ollama embed error (${resp.status}): ${await resp.text()}`);
           }
           const data = (await resp.json()) as { embedding: number[] };
           vectors.push(Float32Array.from(data.embedding));
