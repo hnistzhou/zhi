@@ -113,7 +113,7 @@ export interface ZhiState {
 export const SCOPE_PATTERN =
   /^(personal|space:[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*|session:[A-Za-z0-9._-]+)$/;
 
-export const URI_PATTERN = /^zhi:\/\/[a-z0-9._/-]+$/;
+export const URI_PATTERN = /^zhi:\/\/[\p{L}\p{N}._/-]+$/u;
 
 export function isValidScope(value: string): value is ScopeRef {
   return SCOPE_PATTERN.test(value);

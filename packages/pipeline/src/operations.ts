@@ -7,6 +7,7 @@ import {
   type ZhiStore,
   extractWikiLinks,
   generateUlid,
+  isValidScope,
   parseMarkdownDocument,
   serializeMarkdownDocument,
   writeDocumentAsAi,
@@ -15,6 +16,7 @@ import {
 import type { EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
 import {
   type ProfileCandidateKind,
+  loadProfileCandidates,
   pruneExpiredCandidates,
   recordProfileCandidate,
 } from "./candidates.ts";
@@ -85,6 +87,29 @@ function spaceSlugFromScope(scope: ScopeRef): string {
     return scope.slice("space:".length).split("/")[0] || "general";
   }
   return "general";
+}
+
+function normalizeExtractedScope(raw: unknown, fallback: ScopeRef = "personal"): ScopeRef {
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "personal") return "personal";
+  if (isValidScope(trimmed)) return trimmed;
+  if (trimmed.startsWith("space:")) {
+    const cleaned = trimmed
+      .slice("space:".length)
+      .split("/")
+      .map((seg) => seg.replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, ""))
+      .filter(Boolean)
+      .join("/");
+    if (cleaned && isValidScope(`space:${cleaned}`)) {
+      return `space:${cleaned}` as ScopeRef;
+    }
+  }
+  const slug = trimmed.replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  if (slug && isValidScope(`space:${slug}`)) {
+    return `space:${slug}` as ScopeRef;
+  }
+  return fallback;
 }
 
 function targetPathForDoc(
@@ -787,9 +812,20 @@ export async function consolidate(
     let wikiWriteCount = 0;
 
     if (rawSummariesForPrompt.length > 0 && options?.llm) {
+      const existingCandidates = await loadProfileCandidates(store);
+      const candidateContext =
+        existingCandidates.length > 0
+          ? `\n\nExisting pending profile candidates (reuse exact title if a new observation matches one of these):\n${existingCandidates
+              .map(
+                (c) =>
+                  `- [${c.kind}] title="${c.title}" (count=${c.evidence_count}): ${c.statement}`,
+              )
+              .join("\n")}\n\n`
+          : "";
+
       const payload = await options.llm.completeJson<ConsolidationExtractionPayload>(
         CONSOLIDATE_SYSTEM_PROMPT,
-        rawSummariesForPrompt.join("\n\n---\n\n"),
+        `${candidateContext}${rawSummariesForPrompt.join("\n\n---\n\n")}`,
       );
 
       // Write daily summary into working/daily/YYYY-MM-DD.md when present
@@ -912,15 +948,16 @@ export async function consolidate(
           continue;
         }
 
+        const safeScope = normalizeExtractedScope(item.scope, "personal");
         const slug = slugify(item.title);
-        const target = targetPathForDoc(item.scope, item.kind, slug, nowIso);
+        const target = targetPathForDoc(safeScope, item.kind, slug, nowIso);
         const newId = generateUlid(now.getTime());
 
         const doc: ZhiDocument = {
           frontmatter: {
             id: newId,
             uri: target.uri,
-            scope: item.scope,
+            scope: safeScope,
             kind: item.kind,
             status: "active",
             pinned: false,
@@ -936,30 +973,34 @@ export async function consolidate(
           body: `# ${item.title}\n\n${item.content.trim()}`,
         };
 
-        const res = await writeDocumentAsAi(
-          store.storage,
-          target.logicalPath,
-          doc,
-          now,
-        );
-        if (res.outcome === "written") {
-          wikiWriteCount++;
-          writtenPaths.push(res.path);
-          if (item.supersedes && item.supersedes.length > 0) {
-            await markSuperseded(
-              store,
-              index,
-              item.supersedes,
-              newId,
-              nowIso,
-              options?.embedder,
-            );
+        try {
+          const res = await writeDocumentAsAi(
+            store.storage,
+            target.logicalPath,
+            doc,
+            now,
+          );
+          if (res.outcome === "written") {
+            wikiWriteCount++;
+            writtenPaths.push(res.path);
+            if (item.supersedes && item.supersedes.length > 0) {
+              await markSuperseded(
+                store,
+                index,
+                item.supersedes,
+                newId,
+                nowIso,
+                options?.embedder,
+              );
+            }
+            if (index) {
+              await index.upsertFile(store, res.path, options?.embedder);
+            }
+          } else {
+            conflictPaths.push(res.conflictPath);
           }
-          if (index) {
-            await index.upsertFile(store, res.path, options?.embedder);
-          }
-        } else {
-          conflictPaths.push(res.conflictPath);
+        } catch {
+          // Skip malformed extracted item without aborting the batch
         }
       }
     }

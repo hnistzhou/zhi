@@ -76,6 +76,38 @@ export interface CandidateObservationResult {
  * Once confirmed across >= promoteCount distinct sessions, promotes automatically
  * and removes itself from the pending candidate list.
  */
+const zhSeg =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter("zh-CN", { granularity: "word" })
+    : null;
+
+function extractMatchTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const lower = text.toLowerCase();
+  if (zhSeg) {
+    for (const s of zhSeg.segment(lower)) {
+      const piece = s.segment.trim();
+      if (s.isWordLike && piece.length >= 2) tokens.add(piece);
+    }
+  } else {
+    for (const p of lower.split(/\s+/)) {
+      if (p.length >= 2) tokens.add(p);
+    }
+  }
+  return tokens;
+}
+
+function tokenOverlapRatio(a: string, b: string): number {
+  const ta = extractMatchTokens(a);
+  const tb = extractMatchTokens(b);
+  if (ta.size === 0 || tb.size === 0) return 0;
+  let common = 0;
+  for (const t of ta) {
+    if (tb.has(t)) common++;
+  }
+  return common / Math.min(ta.size, tb.size);
+}
+
 export async function recordProfileCandidate(
   store: ZhiStore,
   input: CandidateObservationInput,
@@ -85,11 +117,13 @@ export async function recordProfileCandidate(
   const key = normalizeCandidateKey(input.kind, input.title);
   const candidates = await loadProfileCandidates(store);
 
+  const incomingText = `${input.title} ${input.statement}`;
   const existingIdx = candidates.findIndex(
     (c) =>
       c.key === key ||
       (c.kind === input.kind &&
-        c.title.trim().toLowerCase() === input.title.trim().toLowerCase()),
+        (c.title.trim().toLowerCase() === input.title.trim().toLowerCase() ||
+          tokenOverlapRatio(`${c.title} ${c.statement}`, incomingText) >= 0.4)),
   );
 
   let updated: ProfileCandidate;

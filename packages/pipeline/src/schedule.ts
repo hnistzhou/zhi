@@ -106,6 +106,8 @@ export function renderLaunchdPlist(params: {
     <string>--home</string>
     <string>${xmlEscape(params.homeDir)}</string>
   </array>
+  <key>WorkingDirectory</key>
+  <string>${xmlEscape(params.homeDir)}</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>

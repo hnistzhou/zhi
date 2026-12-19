@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -68,6 +68,64 @@ function resolveBinary(name: string, extraPaths: string[]): string {
     if (existsSync(p)) return p;
   }
   return name;
+}
+
+/**
+ * On macOS, launchd jobs do not inherit GUI/system HTTP(S) proxy env vars.
+ * Dynamically inspect `scutil --proxy` when no proxy env is present so
+ * unattended headless runners (e.g. codex exec) can reach their endpoints.
+ */
+export function detectMacOsSystemProxyEnv(
+  baseEnv: Record<string, string | undefined>,
+): Record<string, string> {
+  if (
+    process.platform !== "darwin" ||
+    baseEnv.https_proxy ||
+    baseEnv.HTTPS_PROXY ||
+    baseEnv.http_proxy ||
+    baseEnv.HTTP_PROXY
+  ) {
+    return {};
+  }
+
+  try {
+    const out = execFileSync("scutil", ["--proxy"], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const getVal = (key: string): string | null => {
+      const m = new RegExp(`^\\s*${key}\\s*:\\s*(.+)$`, "m").exec(out);
+      return m?.[1]?.trim() ?? null;
+    };
+
+    const extra: Record<string, string> = {};
+    if (getVal("HTTPSEnable") === "1") {
+      const host = getVal("HTTPSProxy");
+      const port = getVal("HTTPSPort");
+      if (host && port) {
+        const url = `http://${host}:${port}`;
+        extra.https_proxy = url;
+        extra.HTTPS_PROXY = url;
+      }
+    }
+    if (getVal("HTTPEnable") === "1") {
+      const host = getVal("HTTPProxy");
+      const port = getVal("HTTPPort");
+      if (host && port) {
+        const url = `http://${host}:${port}`;
+        extra.http_proxy = url;
+        extra.HTTP_PROXY = url;
+      }
+    }
+    if (Object.keys(extra).length > 0) {
+      extra.no_proxy = "127.0.0.1,localhost";
+      extra.NO_PROXY = "127.0.0.1,localhost";
+    }
+    return extra;
+  } catch {
+    return {};
+  }
 }
 
 function extractJsonObject(raw: string): string {
@@ -151,8 +209,12 @@ export function createHostCliLlmClient(
   return {
     async completeJson<T>(systemPrompt: string, userPrompt: string): Promise<T> {
       const combinedPrompt = `${systemPrompt}\n\n---\n\n${userPrompt}\n\nReturn strictly valid JSON only.`;
+      const proxyEnv = options.executor
+        ? {}
+        : detectMacOsSystemProxyEnv(process.env);
       const childEnv: Record<string, string | undefined> = {
         ...process.env,
+        ...proxyEnv,
         ZHI_CAPTURE_DISABLED: "1",
       };
 
