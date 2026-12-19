@@ -1,0 +1,15 @@
+{
+  "name": "@zhi/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "zhi": "./src/bin.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@zhi/core": "workspace:*"
+  }
+}

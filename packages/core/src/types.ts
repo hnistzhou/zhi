@@ -1,0 +1,120 @@
+export const DOCUMENT_KINDS = [
+  "preference",
+  "interest",
+  "principle",
+  "active",
+  "daily",
+  "task",
+  "concept",
+  "decision",
+  "playbook",
+  "index",
+  "raw",
+] as const;
+
+export type DocumentKind = (typeof DOCUMENT_KINDS)[number];
+
+export const DOCUMENT_STATUSES = [
+  "candidate",
+  "active",
+  "superseded",
+  "retired",
+] as const;
+
+export type DocumentStatus = (typeof DOCUMENT_STATUSES)[number];
+
+export type ScopeRef = "personal" | `space:${string}` | `session:${string}`;
+
+export interface DocumentFrontmatter {
+  id: string;
+  uri: string;
+  scope: ScopeRef;
+  kind: DocumentKind;
+  status: DocumentStatus;
+  pinned: boolean;
+  ttl_days: number | null;
+  supersedes: string[];
+  superseded_by: string | null;
+  sources: string[];
+  entities: string[];
+  created_at: string;
+  updated_at: string;
+  last_ai_hash: string | null;
+}
+
+export interface ZhiDocument {
+  frontmatter: DocumentFrontmatter;
+  body: string;
+}
+
+export interface RawDocumentFrontmatter {
+  id: string;
+  uri: string;
+  scope: ScopeRef;
+  kind: "raw";
+  source_channel: string;
+  source_ref: string;
+  title: string | null;
+  content_hash: string;
+  attachment: string | null;
+  ingested_at: string;
+}
+
+export interface RawDocument {
+  frontmatter: RawDocumentFrontmatter;
+  body: string;
+}
+
+export interface ModelEndpointConfig {
+  provider: "openai-compatible" | "anthropic" | "ollama";
+  base_url: string;
+  model: string;
+  api_key_env: string;
+}
+
+export interface ZhiConfig {
+  schema_version: number;
+  models: {
+    extract: ModelEndpointConfig | null;
+    consolidate: ModelEndpointConfig | null;
+    embed: ModelEndpointConfig | null;
+  };
+  budgets: {
+    startup_inject_tokens: number;
+    search_default_top_k: number;
+    active_default_ttl_days: number;
+  };
+  capture: {
+    enabled: boolean;
+  };
+}
+
+export interface ZhiState {
+  schema_version: number;
+  paused: boolean;
+  paused_at: string | null;
+  paused_reason: string | null;
+  last_consolidate_at: string | null;
+  last_reindex_at: string | null;
+}
+
+export const SCOPE_PATTERN =
+  /^(personal|space:[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*|session:[A-Za-z0-9._-]+)$/;
+
+export const URI_PATTERN = /^zhi:\/\/[a-z0-9._/-]+$/;
+
+export function isValidScope(value: string): value is ScopeRef {
+  return SCOPE_PATTERN.test(value);
+}
+
+export function isValidUri(value: string): boolean {
+  return URI_PATTERN.test(value);
+}
+
+export function isDocumentKind(value: string): value is DocumentKind {
+  return (DOCUMENT_KINDS as readonly string[]).includes(value);
+}
+
+export function isDocumentStatus(value: string): value is DocumentStatus {
+  return (DOCUMENT_STATUSES as readonly string[]).includes(value);
+}
