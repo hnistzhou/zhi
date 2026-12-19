@@ -1,21 +1,43 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const name = "zhi";
 export const inject = ["tools", "systemPrompt"];
 
-let defineTool = null;
-try {
-  const mod = await import("@deepseek-ai/dsh-tools");
-  if (typeof mod.defineTool === "function") {
-    defineTool = mod.defineTool;
+async function loadDefineTool() {
+  try {
+    const mod = await import("@deepseek-ai/dsh-tools");
+    if (typeof mod.defineTool === "function") return mod.defineTool;
+  } catch {
+    // Fallback for pnpm-linked local plugin where realpath is outside $DSH_HOME/profiles
   }
-} catch {
-  // Running outside DSH host (e.g. unit/conformance tests)
+
+  const dshHome = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
+  const probeAnchors = [
+    path.join(dshHome, "profiles", "desktop", "package.json"),
+    path.join(dshHome, "profiles", "web", "package.json"),
+    path.join(dshHome, "profiles", "package.json"),
+    path.join(process.cwd(), "package.json"),
+  ];
+
+  for (const anchor of probeAnchors) {
+    try {
+      const req = createRequire(anchor);
+      const resolved = req.resolve("@deepseek-ai/dsh-tools");
+      const mod = await import(pathToFileURL(resolved).href);
+      if (typeof mod.defineTool === "function") return mod.defineTool;
+    } catch {
+      // Try next anchor
+    }
+  }
+  return null;
 }
+
+const defineTool = await loadDefineTool();
 
 const __filename = realpathSync(fileURLToPath(import.meta.url));
 const __dirname = path.dirname(__filename);
