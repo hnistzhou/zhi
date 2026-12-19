@@ -379,4 +379,61 @@ describe("L3-004: Hot/Cold Lifecycle, Update-in-Place, Orphan Retirement & Dashb
       index.close();
     }
   });
+
+  test("B-tier prerecall rejects low-similarity vector noise and A-tier preference/daily kinds", async () => {
+    const { store, index } = await makeFixture();
+    try {
+      // Simulate bge-m3 baseline similarity (~0.38) between unrelated query and a hot decision + preference
+      const lowSimEmbedder: EmbeddingProvider = {
+        async embed(texts: string[]) {
+          return {
+            model: "test-bge-like",
+            vectors: texts.map((t) =>
+              t.includes("unrelated quantum")
+                ? new Float32Array([1.0, 0.0, 0.0])
+                : new Float32Array([0.38, 0.925, 0.0]),
+            ),
+          };
+        },
+      };
+
+      await rememberItem(
+        store,
+        index,
+        {
+          title: "Native SQLite Storage Decision",
+          content: "Use native bun:sqlite without external ORM.",
+          scope: "space:zhi",
+          kind: "decision",
+        },
+        { embedder: lowSimEmbedder },
+      );
+      await rememberItem(
+        store,
+        index,
+        {
+          title: "User Preference",
+          content: "Prefer concise answers for unrelated quantum topics.",
+          scope: "personal",
+          kind: "preference",
+        },
+        { embedder: lowSimEmbedder },
+      );
+
+      const pre = await assembleFirstTurnPreRecall(
+        store,
+        index,
+        {
+          query: "unrelated quantum",
+          currentSpace: "space:zhi",
+        },
+        lowSimEmbedder,
+      );
+      // Both unrelated low-cosine decision (0.38 < 0.52) and A-tier preference must be filtered out
+      expect(pre.hitIds).toEqual([]);
+      expect(pre.text).toBe("");
+    } finally {
+      index.close();
+    }
+  });
 });

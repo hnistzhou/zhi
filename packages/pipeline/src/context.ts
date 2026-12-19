@@ -271,22 +271,34 @@ export async function assembleFirstTurnPreRecall(
     {
       query,
       currentSpace: options.currentSpace,
-      topK: topK + exclude.size + 2,
+      topK: topK + exclude.size + 6,
       includeHistory: false,
       includeRaw: false,
       hotOnly: true,
       hotWindowDays: config.loop.hot_window_days,
+      minVectorSimilarity: 0.52,
       nowMs: options.now?.getTime(),
     },
     embedder,
   );
 
+  // Exclude kinds already injected by A-tier startup context (preferences/principles/active/daily/index)
+  const A_TIER_KINDS = new Set([
+    "index",
+    "preference",
+    "principle",
+    "active",
+    "daily",
+    "raw",
+  ]);
+
   const selected = searchRes.hits
     .filter(
       (h) =>
-        h.kind !== "index" &&
+        !A_TIER_KINDS.has(h.kind) &&
         !exclude.has(h.id) &&
-        h.score >= minScore,
+        h.score >= minScore &&
+        (h.matchedVia.includes("bm25") || (h.vectorScore ?? 0) >= 0.52),
     )
     .slice(0, topK);
 

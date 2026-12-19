@@ -33,6 +33,7 @@ export interface SearchOptions {
   includeRaw?: boolean | undefined;
   hotOnly?: boolean | undefined;
   hotWindowDays?: number | undefined;
+  minVectorSimilarity?: number | undefined;
   nowMs?: number | undefined;
 }
 
@@ -52,6 +53,7 @@ export interface SearchHit {
   supersededBy: string | null;
   updatedAt: string;
   score: number;
+  vectorScore?: number | undefined;
   matchedVia: Array<"bm25" | "vector" | "graph">;
   temperature: "hot" | "cold";
   recallCount: number;
@@ -878,6 +880,8 @@ export class ZhiIndex {
 
     // 2. RAG vector similarity path
     const vectorDocIds: string[] = [];
+    const vectorScores = new Map<string, number>();
+    const minVectorSim = options.minVectorSimilarity ?? 0.35;
     if (embedder) {
       const embCount = (
         this.db.query("SELECT COUNT(*) as c FROM chunk_embeddings").get() as {
@@ -908,7 +912,7 @@ export class ZhiIndex {
             const doc = docMap.get(row.doc_id);
             if (!doc || !this.matchesFilters(doc, options, telemetryMap, nowMs)) continue;
             const sim = cosineSimilarity(qVec, bufferToFloat32(row.vector));
-            if (sim <= 0.1) continue;
+            if (sim < minVectorSim) continue;
             const prev = bestPerDoc.get(row.doc_id);
             if (!prev || sim > prev.sim) {
               bestPerDoc.set(row.doc_id, { sim, content: row.content });
@@ -921,6 +925,7 @@ export class ZhiIndex {
           for (let i = 0; i < Math.min(40, rankedVec.length); i++) {
             const [docId, info] = rankedVec[i]!;
             vectorDocIds.push(docId);
+            vectorScores.set(docId, Number(info.sim.toFixed(4)));
             recordHit(docId, i, "vector", 1.15, extractSummary(info.content, 220));
           }
         }
@@ -1031,6 +1036,7 @@ export class ZhiIndex {
         supersededBy: doc.superseded_by,
         updatedAt: doc.updated_at,
         score: finalScore,
+        vectorScore: vectorScores.get(docId),
         matchedVia: Array.from(matchedVia.get(docId) ?? []),
         temperature: hot ? "hot" : "cold",
         recallCount: tel?.recallCount ?? 0,
