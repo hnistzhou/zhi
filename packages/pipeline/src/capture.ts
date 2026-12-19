@@ -58,6 +58,14 @@ export async function captureHookEvent(
       return { captured: false, skippedReason: "empty" };
     }
 
+    // Do not re-capture in-host consolidation meta-turns back into staging/inbox/
+    if (
+      trimmed.includes("consolidate_prepare") &&
+      trimmed.includes("consolidate_apply")
+    ) {
+      return { captured: false, skippedReason: "consolidation_meta_turn" };
+    }
+
     const truncated =
       trimmed.length > MAX_EVENT_CHARS
         ? `${trimmed.slice(0, MAX_EVENT_CHARS)}…[truncated]`

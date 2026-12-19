@@ -251,6 +251,8 @@ export function apply(ctx, config = {}) {
     }),
   );
 
+  let lastConsolidationAt = 0;
+
   ctx.tools.register(
     wrapTool({
       name: "zhi_status",
@@ -275,6 +277,7 @@ export function apply(ctx, config = {}) {
       output: textOutput,
       async execute({ action = "status", reason, harness = "dsh", payload_json }) {
         if (action === "consolidate_prepare") {
+          lastConsolidationAt = Date.now();
           return runZhiCli(
             ["consolidate", "--prepare", "--harness", harness, "--json"],
             config,
@@ -282,6 +285,7 @@ export function apply(ctx, config = {}) {
           );
         }
         if (action === "consolidate_apply") {
+          lastConsolidationAt = Date.now();
           if (!payload_json) {
             throw new Error("payload_json is required for action=consolidate_apply");
           }
@@ -379,6 +383,7 @@ export function apply(ctx, config = {}) {
       if (event.type === "turn/end") {
         const buf = turnBuffers.get(session) ?? [];
         turnBuffers.set(session, []);
+        if (Date.now() - lastConsolidationAt < 120_000) return;
         const summary =
           buf.join("\n\n") ||
           (typeof event.data?.summary === "string" ? event.data.summary : "") ||

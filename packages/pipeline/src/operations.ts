@@ -1034,32 +1034,49 @@ async function applyExtractedPayload(
         const existingSnap = await store.storage.read(target.logicalPath);
         if (existingSnap) {
           const existing = parseMarkdownDocument(existingSnap.content);
-          const addition = `\n## ${obs.candidate.title} (${nowIso.slice(0, 10)})\n\n${obs.candidate.statement}\n<!-- auto-promoted, sources: ${obs.candidate.sources.join(", ")} -->`;
-          const updatedProfile: ZhiDocument = {
-            frontmatter: {
-              ...existing.frontmatter,
-              sources: Array.from(
-                new Set([
-                  ...existing.frontmatter.sources,
-                  ...obs.candidate.sources,
-                ]),
-              ),
-              updated_at: nowIso,
-            },
-            body: `${existing.body.trimEnd()}\n${addition}`,
-          };
-          const res = await writeDocumentAsAi(
-            store.storage,
-            target.logicalPath,
-            updatedProfile,
-            now,
-          );
-          if (res.outcome === "written") {
-            writtenPaths.push(res.path);
-            autoPromotedPreferences.push(obs.candidate.title);
-            if (index) await index.upsertFile(store, res.path, context.embedder);
-          } else {
-            conflictPaths.push(res.conflictPath);
+          const sectionHeading = `## ${obs.candidate.title}`;
+          if (!existing.body.includes(sectionHeading)) {
+            const addition = `\n${sectionHeading} (${nowIso.slice(0, 10)})\n\n${obs.candidate.statement}\n<!-- auto-promoted, sources: ${obs.candidate.sources.join(", ")} -->`;
+            const updatedProfile: ZhiDocument = {
+              frontmatter: {
+                ...existing.frontmatter,
+                sources: Array.from(
+                  new Set([
+                    ...existing.frontmatter.sources,
+                    ...obs.candidate.sources,
+                  ]),
+                ),
+                updated_at: nowIso,
+              },
+              body: `${existing.body.trimEnd()}\n${addition}`,
+            };
+
+            // Strictly append a new section to shared profile/*.md without touching any existing
+            // human-edited text (preserves existing last_ai_hash ownership for any future rewrites).
+            if (existing.frontmatter.last_ai_hash === null) {
+              await store.storage.write(
+                target.logicalPath,
+                serializeMarkdownDocument(updatedProfile),
+                existingSnap.etag,
+              );
+              writtenPaths.push(target.logicalPath);
+              autoPromotedPreferences.push(obs.candidate.title);
+              if (index) await index.upsertFile(store, target.logicalPath, context.embedder);
+            } else {
+              const res = await writeDocumentAsAi(
+                store.storage,
+                target.logicalPath,
+                updatedProfile,
+                now,
+              );
+              if (res.outcome === "written") {
+                writtenPaths.push(res.path);
+                autoPromotedPreferences.push(obs.candidate.title);
+                if (index) await index.upsertFile(store, res.path, context.embedder);
+              } else {
+                conflictPaths.push(res.conflictPath);
+              }
+            }
           }
         }
       }
