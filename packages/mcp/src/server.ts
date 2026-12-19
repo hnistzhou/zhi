@@ -9,9 +9,12 @@ import {
 } from "@zhi/core";
 import { type EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
 import {
+  type ConsolidationExtractionPayload,
+  applyConsolidation,
   createEmbeddingProvider,
   forgetItem,
   ingestSource,
+  prepareConsolidation,
   readAudit,
   recordAudit,
   rememberItem,
@@ -156,16 +159,32 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "zhi_status",
     description:
-      "Inspect zhi store health, counts, recent recall/write audit entries, or pause/resume automatic capture.",
+      "Inspect zhi store health, counts, audit log, pause/resume capture, or run in-host consolidation (consolidate_prepare / consolidate_apply).",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["status", "doctor", "audit", "pause", "resume"],
+          enum: [
+            "status",
+            "doctor",
+            "audit",
+            "pause",
+            "resume",
+            "consolidate_prepare",
+            "consolidate_apply",
+          ],
         },
         reason: { type: "string" },
         limit: { type: "integer", minimum: 1, maximum: 100 },
+        harness: {
+          type: "string",
+          description: "Harness name for consolidate_prepare / consolidate_apply",
+        },
+        payload_json: {
+          type: "string",
+          description: "Extracted JSON string for consolidate_apply",
+        },
       },
       additionalProperties: false,
     },
@@ -391,6 +410,42 @@ export async function callMcpTool(
         }
         if (action === "resume") {
           return textResult(await ctx.store.resume());
+        }
+        if (action === "consolidate_prepare") {
+          const targetHarness =
+            (typeof args.harness === "string" && args.harness.trim()) ||
+            ctx.harness ||
+            "antigravity";
+          const embedder = await resolveOptionalEmbedder(ctx);
+          const bundle = await prepareConsolidation(ctx.store, ctx.index, {
+            harness: targetHarness,
+            embedder,
+          });
+          return textResult(bundle);
+        }
+        if (action === "consolidate_apply") {
+          const targetHarness =
+            (typeof args.harness === "string" && args.harness.trim()) ||
+            ctx.harness ||
+            "antigravity";
+          const rawJson =
+            typeof args.payload_json === "string" ? args.payload_json.trim() : "";
+          if (!rawJson) {
+            return textResult(
+              "payload_json is required for action=consolidate_apply",
+              true,
+            );
+          }
+          const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(rawJson);
+          const payload = JSON.parse(
+            fenced?.[1]?.trim() ?? rawJson,
+          ) as ConsolidationExtractionPayload;
+          const embedder = await resolveOptionalEmbedder(ctx);
+          const report = await applyConsolidation(ctx.store, ctx.index, payload, {
+            harness: targetHarness,
+            embedder,
+          });
+          return textResult(report);
         }
         return textResult(await ctx.store.getStatus());
       }

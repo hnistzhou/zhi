@@ -9,11 +9,9 @@ Use this skill when the user invokes `/zhi-consolidate`, responds to a pending-c
 
 ## Procedure
 
-1. Export pending Antigravity sessions with pre-archived `raw:<id>` references and existing profile candidates:
-   ```bash
-   ZHI_CAPTURE_DISABLED=1 zhi consolidate --prepare --harness antigravity --json
-   ```
-   (If `zhi` is not on `PATH`, run `ZHI_CAPTURE_DISABLED=1 bun run packages/cli/src/bin.ts consolidate --prepare --harness antigravity --json` from the zhi repo.)
+1. Export pending Antigravity sessions with pre-archived `raw:<id>` references and existing profile candidates by calling `zhi_status`:
+   - `action`: `"consolidate_prepare"`
+   - `harness`: `"antigravity"`
 
 2. If `inboxFiles` is empty, report that there are no pending Antigravity sessions and stop.
 
@@ -22,11 +20,9 @@ Use this skill when the user invokes `/zhi-consolidate`, responds to a pending-c
    - Every item MUST cite at least one real `raw:<id>` from `rawIds` in `sources`.
    - Reuse the exact candidate `title` when an observation matches an existing pending profile candidate.
 
-4. Apply the extracted JSON through zhi's deterministic provenance gate, two-stage preference auto-promotion, and Human-Wins conflict guard:
-   ```bash
-   ZHI_CAPTURE_DISABLED=1 zhi consolidate --apply --harness antigravity --json <<'EOF'
-   <YOUR_JSON_HERE>
-   EOF
-   ```
+4. Apply the extracted JSON through zhi's deterministic provenance gate, two-stage preference auto-promotion, and Human-Wins conflict guard by calling `zhi_status`:
+   - `action`: `"consolidate_apply"`
+   - `harness`: `"antigravity"`
+   - `payload_json`: your strictly valid JSON string
 
 5. Report a brief 1–2 line summary of archived sessions, updated files, and any auto-promoted preferences.

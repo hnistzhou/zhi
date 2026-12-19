@@ -89,7 +89,7 @@ export function runZhiCli(args, config = {}, options = {}) {
         cwd: options.cwd || process.cwd(),
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
-        env: { ...process.env },
+        env: { ...process.env, ...(options.env ?? {}) },
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -255,16 +255,46 @@ export function apply(ctx, config = {}) {
     wrapTool({
       name: "zhi_status",
       description:
-        "Inspect zhi store counts, doctor health, recall audit log, or pause/resume automatic capture.",
+        "Inspect zhi store counts, doctor health, recall audit log, pause/resume capture, or run in-host consolidation (consolidate_prepare / consolidate_apply).",
       parameters: {
         action: {
           type: "string",
-          description: "One of: status, doctor, audit, pause, resume (default: status)",
+          description:
+            "One of: status, doctor, audit, pause, resume, consolidate_prepare, consolidate_apply (default: status)",
         },
         reason: { type: "string", description: "Optional reason when pausing" },
+        harness: {
+          type: "string",
+          description: "Harness name for consolidate_prepare / consolidate_apply (default: dsh)",
+        },
+        payload_json: {
+          type: "string",
+          description: "Extracted JSON payload string for consolidate_apply",
+        },
       },
       output: textOutput,
-      async execute({ action = "status", reason }) {
+      async execute({ action = "status", reason, harness = "dsh", payload_json }) {
+        if (action === "consolidate_prepare") {
+          return runZhiCli(
+            ["consolidate", "--prepare", "--harness", harness, "--json"],
+            config,
+            { timeoutMs: 30000, env: { ZHI_CAPTURE_DISABLED: "1" } },
+          );
+        }
+        if (action === "consolidate_apply") {
+          if (!payload_json) {
+            throw new Error("payload_json is required for action=consolidate_apply");
+          }
+          return runZhiCli(
+            ["consolidate", "--apply", "--harness", harness, "--json"],
+            config,
+            {
+              stdin: String(payload_json),
+              timeoutMs: 30000,
+              env: { ZHI_CAPTURE_DISABLED: "1" },
+            },
+          );
+        }
         const args = [action, "--json"];
         if (action === "pause" && reason) args.push("--reason", reason);
         return runZhiCli(args, config);

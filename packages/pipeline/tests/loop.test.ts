@@ -255,7 +255,7 @@ describe("Loop Slice A: HostCliLlmRunner & anti-recursion guard", () => {
       });
       expect(agyCtxBefore.pendingConsolidationCount).toBe(1);
       expect(agyCtxBefore.text).toContain("Pending Consolidation");
-      expect(agyCtxBefore.text).toContain("/zhi-consolidate");
+      expect(agyCtxBefore.text).toContain("consolidate_prepare");
 
       // User runs /zhi-consolidate inside Antigravity: prepare -> Gemini extracts -> apply
       const prepared = await prepareConsolidation(store, index, {
