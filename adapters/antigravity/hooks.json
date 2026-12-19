@@ -1,0 +1,30 @@
+{
+  "zhi": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bash ./hooks/run-hook.sh PreInvocation",
+        "timeout": 3
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ./hooks/run-hook.sh PostToolUse",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bash ./hooks/run-hook.sh Stop",
+        "timeout": 3
+      }
+    ]
+  }
+}

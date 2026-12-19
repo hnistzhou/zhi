@@ -14,7 +14,10 @@
     "allowImportingTsExtensions": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "verbatimModuleSyntax": true
+    "verbatimModuleSyntax": true,
+    "paths": {
+      "@zhi/*": ["./packages/*/src/index.ts"]
+    }
   },
   "include": [
     "packages/*/src/**/*.ts",

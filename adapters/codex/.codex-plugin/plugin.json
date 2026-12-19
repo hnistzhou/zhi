@@ -1,0 +1,11 @@
+{
+  "name": "zhi",
+  "version": "0.1.0",
+  "description": "Local-first personal memory and knowledge engine across agents.",
+  "homepage": "https://github.com/hnistzhou/zhi",
+  "repository": "https://github.com/hnistzhou/zhi",
+  "license": "MIT",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/"
+}

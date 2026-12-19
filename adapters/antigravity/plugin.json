@@ -1,0 +1,18 @@
+{
+  "name": "zhi",
+  "displayName": "Zhi",
+  "version": "0.1.0",
+  "description": "Local-first personal memory and knowledge engine across agents (Raw -> Profile/Working/LLM-Wiki -> Hybrid RAG+BM25+Graph).",
+  "category": "Developer Tools",
+  "keywords": [
+    "memory",
+    "knowledge",
+    "wiki",
+    "rag",
+    "bm25",
+    "local-first"
+  ],
+  "homepage": "https://github.com/hnistzhou/zhi",
+  "repository": "https://github.com/hnistzhou/zhi",
+  "license": "MIT"
+}

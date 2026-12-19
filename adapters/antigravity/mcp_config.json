@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "zhi": {
+      "command": "bash",
+      "args": ["./hooks/run-mcp.sh"]
+    }
+  }
+}

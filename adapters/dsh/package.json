@@ -1,0 +1,24 @@
+{
+  "name": "zhi-dsh",
+  "version": "0.1.0",
+  "description": "Thin DeepSeek Harness (Cordis) adapter for the local-first zhi memory and knowledge engine.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

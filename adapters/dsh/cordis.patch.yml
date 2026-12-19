@@ -1,0 +1,6 @@
+- insert:
+    - id: zhi
+      name: zhi-dsh
+      config:
+        autoContext: true
+        autoCapture: true
