@@ -313,9 +313,19 @@ export function apply(ctx, config = {}) {
       if (context?.signal?.aborted) return assembly;
       if (process.env.ZHI_CAPTURE_DISABLED === "1") return assembly;
 
+      const sessionCwd =
+        context?.agent?.session?.header?.cwd ||
+        assembly?.variables?.cwd ||
+        undefined;
+
       const added = [];
       try {
-        const text = await runZhiCli(["context", "--harness", "dsh"], config, { timeoutMs: 2500 });
+        const ctxArgs = ["context", "--harness", "dsh"];
+        if (sessionCwd) ctxArgs.push("--cwd", sessionCwd);
+        const text = await runZhiCli(ctxArgs, config, {
+          cwd: sessionCwd,
+          timeoutMs: 2500,
+        });
         if (text) added.push({ name: "zhi:context", text });
       } catch {
         // Fail-open
@@ -331,11 +341,12 @@ export function apply(ctx, config = {}) {
           const firstPrompt = extractMessageText(userMsgs[0]);
           if (firstPrompt) {
             preRecalledSessions.add(session);
-            const preRecallText = await runZhiCli(
-              ["prerecall", firstPrompt.slice(0, 400)],
-              config,
-              { timeoutMs: 1200 },
-            );
+            const preArgs = ["prerecall", firstPrompt.slice(0, 400)];
+            if (sessionCwd) preArgs.push("--cwd", sessionCwd);
+            const preRecallText = await runZhiCli(preArgs, config, {
+              cwd: sessionCwd,
+              timeoutMs: 1200,
+            });
             if (preRecallText) {
               added.push({ name: "zhi:pre-recall", text: preRecallText });
             }
@@ -389,11 +400,16 @@ export function apply(ctx, config = {}) {
           (typeof event.data?.summary === "string" ? event.data.summary : "") ||
           (typeof event.data?.text === "string" ? event.data.text : "");
         if (!summary.trim()) return;
+        const sessionCwd = session?.header?.cwd || undefined;
         const payload = JSON.stringify({
           session_id: session.id ?? "dsh-session",
+          cwd: sessionCwd,
           last_assistant_message: summary,
         });
-        void runZhiCli(["hook", "Stop", "--harness", "dsh"], config, {
+        const hookArgs = ["hook", "Stop", "--harness", "dsh"];
+        if (sessionCwd) hookArgs.push("--cwd", sessionCwd);
+        void runZhiCli(hookArgs, config, {
+          cwd: sessionCwd,
           stdin: payload,
           timeoutMs: 2500,
         }).catch(() => {});
