@@ -284,10 +284,6 @@ export async function callMcpTool(
           embedder,
         );
 
-        if (res.hits.length > 0) {
-          ctx.index.recordRecall(res.hits.slice(0, 3).map((h) => h.id));
-        }
-
         await recordAudit(ctx.store, {
           action: "search",
           harness: ctx.harness,
@@ -306,6 +302,12 @@ export async function callMcpTool(
         }
         const doc = ctx.index.readDocument(target);
         if (!doc) return textResult(`Document not found: ${target}`, true);
+        await recordAudit(ctx.store, {
+          action: "read",
+          harness: ctx.harness,
+          summary: `read ${doc.path}`,
+          refs: [doc.id],
+        });
         return textResult(doc);
       }
 

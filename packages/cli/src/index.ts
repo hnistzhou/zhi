@@ -619,10 +619,6 @@ export async function runCli(
             embedder,
           );
 
-          if (result.hits.length > 0) {
-            idx.recordRecall(result.hits.slice(0, 3).map((h) => h.id));
-          }
-
           await recordAudit(store, {
             action: "search",
             harness: args.harness ?? "cli",
@@ -669,6 +665,12 @@ export async function runCli(
             io.stderr(`Document not found: ${target}`);
             return 1;
           }
+          await recordAudit(store, {
+            action: "read",
+            harness: args.harness ?? "cli",
+            summary: `read ${doc.path}`,
+            refs: [doc.id],
+          });
           if (args.json) {
             io.stdout(JSON.stringify(doc, null, 2));
           } else {

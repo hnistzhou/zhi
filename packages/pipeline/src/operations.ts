@@ -33,7 +33,7 @@ import type { LlmClient } from "./llm.ts";
 
 export interface AuditEntry {
   timestamp: string;
-  action: "search" | "remember" | "forget" | "ingest" | "consolidate";
+  action: "search" | "read" | "remember" | "forget" | "ingest" | "consolidate";
   harness?: string | undefined;
   summary: string;
   refs: string[];

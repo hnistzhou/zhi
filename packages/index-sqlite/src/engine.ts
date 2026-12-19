@@ -728,7 +728,7 @@ export class ZhiIndex {
               refs?: string[];
               timestamp?: string;
             };
-            if (ev.action === "search" && Array.isArray(ev.refs) && ev.refs.length > 0) {
+            if (ev.action === "read" && Array.isArray(ev.refs) && ev.refs.length > 0) {
               this.recordRecall(ev.refs, ev.timestamp ?? new Date().toISOString());
             }
           } catch {
