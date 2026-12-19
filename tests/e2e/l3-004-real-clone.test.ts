@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { cp, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ZhiStore, parseMarkdownDocument } from "@zhi/core";
@@ -164,6 +164,25 @@ async function createIsolatedZhiClone(): Promise<{
         .get() as { id: string; path: string } | null;
 
       if (coldRow && decRow) {
+        // If the real ~/.zhi currently has 0 unresolved conflicts, seed one synthetic
+        // conflict proposal strictly inside the isolated clone so Case 2A always tests
+        // dashboard conflict inspection without mutating real ~/.zhi.
+        const cloneConflictsDir = path.join(cloneHome, "staging/conflicts");
+        await mkdir(cloneConflictsDir, { recursive: true });
+        const existingConflicts = (await readdir(cloneConflictsDir)).filter((f) =>
+          f.endsWith(".md"),
+        );
+        if (existingConflicts.length === 0) {
+          await writeFile(
+            path.join(
+              cloneConflictsDir,
+              "01SYNTHETIC000000000000000-2026-12-19T00-00-00-000Z.proposed.md",
+            ),
+            "# Proposed Active Focus\n\nAI proposed update awaiting human review (seeded in isolated clone).\n",
+            "utf8",
+          );
+        }
+
         return {
           cloneHome,
           usedRealClone: true,
