@@ -19,6 +19,7 @@ import {
   createEmbeddingProvider,
   createHarnessLlmResolver,
   forgetItem,
+  generateDashboard,
   getScheduleStatus,
   ingestSource,
   installSchedule,
@@ -75,7 +76,8 @@ Commands:
   forget <id|uri|path>      Retire (or --hard delete) a memory/wiki document
   consolidate               Process inbox by source harness (--daily|--weekly|--harness|--prepare|--apply)
   schedule <install|status|uninstall> Manage unattended macOS launchd consolidation jobs
-  lint                      Check broken wikilinks, provenance, expired TTL, and conflicts
+  lint                      Check broken wikilinks, provenance, duplicates, TTL, and conflicts
+  dashboard                 Refresh and print summary of wiki/_dashboard.md
   audit [--limit N]         Show recent recall and write audit log entries
   hook <event>              Host hook entrypoint (--harness <name> [--cwd <dir>])
   mcp                       Start stdio MCP server
@@ -612,9 +614,14 @@ export async function runCli(
               topK: args.topK,
               includeHistory: args.includeHistory,
               includeRaw: args.includeRaw,
+              hotWindowDays: cfg.loop.hot_window_days,
             },
             embedder,
           );
+
+          if (result.hits.length > 0) {
+            idx.recordRecall(result.hits.slice(0, 3).map((h) => h.id));
+          }
 
           await recordAudit(store, {
             action: "search",
@@ -946,17 +953,45 @@ export async function runCli(
           io.stderr(`Store not initialized at ${store.storage.location}; run "zhi init" first.`);
           return 1;
         }
-        const report = await lintStore(store);
-        if (args.json) {
-          io.stdout(JSON.stringify(report, null, 2));
-        } else if (report.issues.length === 0) {
-          io.stdout("Lint passed: 0 issues.");
-        } else {
-          for (const issue of report.issues) {
-            io.stdout(`[${issue.severity.toUpperCase()}] ${issue.code} (${issue.path}): ${issue.detail}`);
+        const idx = ZhiIndex.openForStore(store);
+        try {
+          const report = await lintStore(store, new Date(), idx);
+          await generateDashboard(store, idx);
+          if (args.json) {
+            io.stdout(JSON.stringify(report, null, 2));
+          } else if (report.issues.length === 0) {
+            io.stdout("Lint passed: 0 issues.");
+          } else {
+            for (const issue of report.issues) {
+              io.stdout(`[${issue.severity.toUpperCase()}] ${issue.code} (${issue.path}): ${issue.detail}`);
+            }
           }
+          return report.ok ? 0 : 1;
+        } finally {
+          idx.close();
         }
-        return report.ok ? 0 : 1;
+      }
+
+      case "dashboard": {
+        if (!(await store.isInitialized())) {
+          io.stderr(`Store not initialized at ${store.storage.location}; run "zhi init" first.`);
+          return 1;
+        }
+        const idx = ZhiIndex.openForStore(store);
+        try {
+          const report = await generateDashboard(store, idx);
+          if (args.json) {
+            const snap = await store.storage.read(report.path);
+            io.stdout(JSON.stringify({ report, markdown: snap?.content ?? "" }, null, 2));
+          } else {
+            io.stdout(
+              `Dashboard refreshed: ${report.path} (conflicts=${report.conflictsCount}, duplicates=${report.duplicatePairsCount}, recent7d=${report.recentCount}, topRecalled=${report.topRecalledCount}, upcomingRetire=${report.upcomingRetireCount})`,
+            );
+          }
+          return 0;
+        } finally {
+          idx.close();
+        }
       }
 
       case "audit": {

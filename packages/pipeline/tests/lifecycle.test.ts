@@ -1,0 +1,382 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { ZhiStore, parseMarkdownDocument, writeDocumentAsAi } from "@zhi/core";
+import { type EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
+import {
+  type ConsolidationExtractionPayload,
+  type LlmClient,
+  assembleFirstTurnPreRecall,
+  captureHookEvent,
+  consolidate,
+  generateDashboard,
+  lintStore,
+  refreshWikiIndexes,
+  rememberItem,
+} from "../src/index.ts";
+
+const tempDirs: string[] = [];
+
+async function makeFixture() {
+  const home = await mkdtemp(path.join(os.tmpdir(), "zhi-lifecycle-test-"));
+  tempDirs.push(home);
+  const store = ZhiStore.openLocal(home);
+  await store.init();
+  const index = ZhiIndex.openForStore(store);
+  await index.reindex(store);
+  return { home, store, index };
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("L3-004: Hot/Cold Lifecycle, Update-in-Place, Orphan Retirement & Dashboard", () => {
+  test("B-tier pre-recall restricts to 90d hot set, C-tier searches full corpus, and zhi_read re-warms cold docs", async () => {
+    const { store, index } = await makeFixture();
+    try {
+      const now = new Date("2026-12-19T12:00:00Z");
+      const oldDate = new Date("2026-07-01T12:00:00Z"); // ~171 days old -> cold
+      const recentDate = new Date("2026-12-15T12:00:00Z"); // 4 days old -> hot
+
+      const coldDoc = await rememberItem(
+        store,
+        index,
+        {
+          title: "Cert Signing Pitfall",
+          content: "Codesign certificate error errSecInternalComponent requires unlocking login keychain.",
+          scope: "space:zhi",
+          kind: "playbook",
+        },
+        { now: oldDate },
+      );
+
+      const hotDoc = await rememberItem(
+        store,
+        index,
+        {
+          title: "Cert Signing Automation",
+          content: "Codesign certificate automation runs in CI with ephemeral keychain.",
+          scope: "space:zhi",
+          kind: "playbook",
+        },
+        { now: recentDate },
+      );
+
+      // B-tier pre-recall: hotOnly excludes cold doc, keeps hot doc
+      const preBefore = await assembleFirstTurnPreRecall(store, index, {
+        query: "Codesign certificate keychain",
+        currentSpace: "space:zhi",
+        minScore: 0.005,
+        now,
+      });
+      expect(preBefore.hitIds).toContain(hotDoc.id);
+      expect(preBefore.hitIds).not.toContain(coldDoc.id);
+
+      // C-tier full search: finds BOTH hot and cold, with hot ranked ahead of cold
+      const fullSearch = await index.search({
+        query: "Codesign certificate keychain",
+        currentSpace: "space:zhi",
+        hotWindowDays: 90,
+        nowMs: now.getTime(),
+      });
+      expect(fullSearch.hits.map((h) => h.id)).toContain(hotDoc.id);
+      expect(fullSearch.hits.map((h) => h.id)).toContain(coldDoc.id);
+      expect(fullSearch.hits[0]?.id).toBe(hotDoc.id);
+      expect(fullSearch.hits.find((h) => h.id === coldDoc.id)?.temperature).toBe("cold");
+
+      // Reading the cold doc via zhi_read records recall and re-warms it into the 90d Hot Set
+      const readRes = index.readDocument(coldDoc.id, { now });
+      expect(readRes?.id).toBe(coldDoc.id);
+      expect(index.getTelemetry(coldDoc.id).recallCount).toBe(1);
+
+      const preAfter = await assembleFirstTurnPreRecall(store, index, {
+        query: "Codesign certificate keychain",
+        currentSpace: "space:zhi",
+        minScore: 0.005,
+        now,
+      });
+      expect(preAfter.hitIds).toContain(coldDoc.id);
+    } finally {
+      index.close();
+    }
+  });
+
+  test("refreshWikiIndexes caps space _index.md to top hot entries (pinned first) and collapses overflow", async () => {
+    const { store, index } = await makeFixture();
+    try {
+      const cfg = await store.getConfig();
+      await store.saveConfig({
+        ...cfg,
+        loop: { ...cfg.loop, index_hot_limit: 3, hot_window_days: 90 },
+      });
+
+      const now = new Date("2026-12-19T12:00:00Z");
+      const oldDate = new Date("2026-06-01T12:00:00Z");
+
+      // 1 pinned old doc (always hot & prioritized first)
+      await rememberItem(
+        store,
+        index,
+        {
+          title: "Pinned Foundation Rule",
+          content: "Core architectural invariant.",
+          scope: "space:zhi",
+          kind: "decision",
+          pinned: true,
+        },
+        { now: oldDate },
+      );
+
+      // 4 recent docs
+      for (let i = 1; i <= 4; i++) {
+        await rememberItem(
+          store,
+          index,
+          {
+            title: `Recent Decision ${i}`,
+            content: `Decision details number ${i}.`,
+            scope: "space:zhi",
+            kind: "decision",
+          },
+          { now: new Date(now.getTime() - i * 86_400_000) },
+        );
+      }
+
+      await refreshWikiIndexes(store, index, now);
+      const subIdx = await store.storage.read("wiki/spaces/zhi/_index.md");
+      expect(subIdx).not.toBeNull();
+      const bulletLines = subIdx!.content
+        .split("\n")
+        .filter((l) => l.trim().startsWith("- ["));
+      expect(bulletLines.length).toBe(3);
+      expect(bulletLines[0]).toContain("Pinned Foundation Rule");
+      expect(subIdx!.content).toContain("另有 2 篇历史或低频页");
+    } finally {
+      index.close();
+    }
+  });
+
+  test("consolidate supports Update-in-Place via update_target_id and respects Human-Wins conflict guard", async () => {
+    const { store, index } = await makeFixture();
+    try {
+      const now = new Date("2026-12-19T23:00:00Z");
+      // Seed an AI-authored wiki page
+      const seeded = await rememberItem(
+        store,
+        index,
+        {
+          title: "SQLite Locking Playbook",
+          content: "Enable WAL mode to avoid reader/writer stalls.",
+          scope: "space:zhi",
+          kind: "playbook",
+          author: "ai",
+        },
+        { now: new Date("2026-12-18T10:00:00Z") },
+      );
+
+      await captureHookEvent(store, {
+        harness: "codex",
+        event: "Stop",
+        sessionId: "u1",
+        scope: "space:zhi",
+        text: "Also set busy_timeout when multiple processes write SQLite.",
+      });
+
+      let sawCatalogInPrompt = false;
+      const mockLlm: LlmClient = {
+        async completeJson<T>(_sys: string, userPrompt: string): Promise<T> {
+          if (userPrompt.includes(seeded.id) && userPrompt.includes("SQLite Locking Playbook")) {
+            sawCatalogInPrompt = true;
+          }
+          const rawMatch = /\[(raw:[0-9A-Z]+)\]/.exec(userPrompt);
+          const payload: ConsolidationExtractionPayload = {
+            daily_summary: "Updated SQLite locking playbook with busy_timeout.",
+            items: [
+              {
+                title: "SQLite Locking Playbook",
+                content: "Also configure busy_timeout for concurrent writers.",
+                scope: "space:zhi",
+                kind: "playbook",
+                sources: [rawMatch![1]!],
+                update_target_id: seeded.id,
+              },
+            ],
+          };
+          return payload as T;
+        },
+      };
+
+      const rep1 = await consolidate(store, index, {
+        mode: "daily",
+        llm: mockLlm,
+        now,
+      });
+      expect(sawCatalogInPrompt).toBe(true);
+      expect(rep1.writtenPaths).toContain(seeded.path);
+      expect(rep1.conflictPaths).toEqual([]);
+
+      const afterUpdate = await store.storage.read(seeded.path);
+      expect(afterUpdate?.content).toContain("Enable WAL mode");
+      expect(afterUpdate?.content).toContain("Also configure busy_timeout");
+
+      // Now human manually edits that file -> next Update-in-Place goes to staging/conflicts/
+      await store.storage.write(
+        seeded.path,
+        `${afterUpdate!.content}\n\nHuman handwritten note.`,
+      );
+      await captureHookEvent(store, {
+        harness: "codex",
+        event: "Stop",
+        sessionId: "u2",
+        scope: "space:zhi",
+        text: "Another SQLite concurrency detail.",
+      });
+
+      const rep2 = await consolidate(store, index, {
+        mode: "daily",
+        llm: mockLlm,
+        now: new Date("2026-12-20T23:00:00Z"),
+      });
+      expect(rep2.conflictPaths.length).toBe(1);
+      const humanPreserved = await store.storage.read(seeded.path);
+      expect(humanPreserved?.content).toContain("Human handwritten note.");
+    } finally {
+      index.close();
+    }
+  });
+
+  test("weekly mode soft-retires 365d orphan cold docs while preserving pinned and wikilinked docs", async () => {
+    const { store, index } = await makeFixture();
+    try {
+      const now = new Date("2026-12-20T23:30:00Z");
+      const ancient = new Date("2025-10-01T12:00:00Z"); // > 440 days old
+
+      const orphan = await rememberItem(
+        store,
+        index,
+        {
+          title: "Ancient Orphan Note",
+          content: "Nobody ever linked or recalled this.",
+          scope: "space:zhi",
+          kind: "concept",
+        },
+        { now: ancient },
+      );
+
+      const linked = await rememberItem(
+        store,
+        index,
+        {
+          title: "Ancient Linked Concept",
+          content: "Foundational concept referenced by newer pages.",
+          scope: "space:zhi",
+          kind: "concept",
+        },
+        { now: ancient },
+      );
+
+      const pinned = await rememberItem(
+        store,
+        index,
+        {
+          title: "Ancient Pinned Invariant",
+          content: "Manually pinned forever.",
+          scope: "space:zhi",
+          kind: "decision",
+          pinned: true,
+        },
+        { now: ancient },
+      );
+
+      // Recent active doc linking to `linked`
+      const relSlug = linked.path.replace(/^wiki\/spaces\/zhi\//, "").replace(/\.md$/, "");
+      await rememberItem(
+        store,
+        index,
+        {
+          title: "Active Referencing Doc",
+          content: `Builds directly on [[${relSlug}|Ancient Linked Concept]].`,
+          scope: "space:zhi",
+          kind: "decision",
+        },
+        { now: new Date("2026-12-18T12:00:00Z") },
+      );
+
+      const report = await consolidate(store, index, { mode: "weekly", now });
+      expect(report.retiredExpired).toContain(orphan.path);
+      expect(report.retiredExpired).not.toContain(linked.path);
+      expect(report.retiredExpired).not.toContain(pinned.path);
+
+      // Physical file still exists on disk with status: retired
+      const orphanSnap = await store.storage.read(orphan.path);
+      expect(orphanSnap).not.toBeNull();
+      expect(parseMarkdownDocument(orphanSnap!.content).frontmatter.status).toBe("retired");
+    } finally {
+      index.close();
+    }
+  });
+
+  test("detects high-similarity duplicate pairs, generates wiki/_dashboard.md, and passes store.doctor()", async () => {
+    const { store, index } = await makeFixture();
+    try {
+      const constantEmbedder: EmbeddingProvider = {
+        async embed(texts: string[]) {
+          return {
+            model: "test-const",
+            vectors: texts.map(() => new Float32Array([0.6, 0.8, 0.0])),
+          };
+        },
+      };
+
+      const d1 = await rememberItem(
+        store,
+        index,
+        {
+          title: "Proxy Setup Guide A",
+          content: "Configure macOS scutil proxy for launchd.",
+          scope: "space:zhi",
+          kind: "playbook",
+        },
+        { embedder: constantEmbedder },
+      );
+      await rememberItem(
+        store,
+        index,
+        {
+          title: "Proxy Setup Guide B",
+          content: "Configure macOS scutil proxy for launchd background tasks.",
+          scope: "space:zhi",
+          kind: "playbook",
+        },
+        { embedder: constantEmbedder },
+      );
+
+      index.recordRecall([d1.id]);
+
+      const lint = await lintStore(store, new Date(), index);
+      expect(lint.issues.some((i) => i.code === "duplicate_candidate")).toBe(true);
+
+      const dash = await generateDashboard(store, index);
+      expect(dash.path).toBe("wiki/_dashboard.md");
+      expect(dash.duplicatePairsCount).toBeGreaterThanOrEqual(1);
+      expect(dash.topRecalledCount).toBe(1);
+
+      const dashSnap = await store.storage.read("wiki/_dashboard.md");
+      expect(dashSnap?.content).toContain("# Zhi Knowledge Dashboard");
+      expect(dashSnap?.content).toContain("Proxy Setup Guide A");
+      expect(dashSnap?.content).toContain("Proxy Setup Guide B");
+
+      // doctor() must treat wiki/_dashboard.md as derived view and pass with 0 frontmatter errors
+      const docReport = await store.doctor();
+      const fmCheck = docReport.checks.find((c) => c.name === "markdown_frontmatter");
+      expect(fmCheck?.status).toBe("ok");
+    } finally {
+      index.close();
+    }
+  });
+});

@@ -262,7 +262,7 @@ export function apply(ctx, config = {}) {
         action: {
           type: "string",
           description:
-            "One of: status, doctor, audit, pause, resume, consolidate_prepare, consolidate_apply (default: status)",
+            "One of: status, doctor, audit, dashboard, pause, resume, consolidate_prepare, consolidate_apply (default: status)",
         },
         reason: { type: "string", description: "Optional reason when pausing" },
         harness: {
@@ -276,6 +276,9 @@ export function apply(ctx, config = {}) {
       },
       output: textOutput,
       async execute({ action = "status", reason, harness = "dsh", payload_json }) {
+        if (action === "dashboard") {
+          return runZhiCli(["dashboard", "--json"], config, { timeoutMs: 15000 });
+        }
         if (action === "consolidate_prepare") {
           lastConsolidationAt = Date.now();
           return runZhiCli(

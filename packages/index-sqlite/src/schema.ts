@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 
-export const INDEX_SCHEMA_VERSION = 1;
+export const INDEX_SCHEMA_VERSION = 2;
 
 export function initializeSchema(db: Database): void {
   db.exec(`
@@ -80,6 +80,12 @@ export function initializeSchema(db: Database): void {
 
     CREATE INDEX IF NOT EXISTS idx_relations_dst ON relations(dst_key);
     CREATE INDEX IF NOT EXISTS idx_relations_type ON relations(rel_type);
+
+    CREATE TABLE IF NOT EXISTS doc_telemetry (
+      doc_id TEXT PRIMARY KEY,
+      recall_count INTEGER NOT NULL DEFAULT 0,
+      last_recalled_at TEXT
+    );
   `);
 
   db.query(

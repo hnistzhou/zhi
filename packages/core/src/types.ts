@@ -83,6 +83,9 @@ export interface LoopConfig {
   candidate_ttl_days: number;
   daily_hour: number;
   weekly_day: number;
+  hot_window_days: number;
+  cold_retire_days: number;
+  index_hot_limit: number;
 }
 
 export interface ZhiConfig {
@@ -101,6 +104,7 @@ export interface ZhiConfig {
     enabled: boolean;
   };
   loop: LoopConfig;
+  spaces?: string[] | undefined;
 }
 
 export interface ZhiState {

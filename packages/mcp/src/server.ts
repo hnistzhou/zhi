@@ -13,6 +13,7 @@ import {
   applyConsolidation,
   createEmbeddingProvider,
   forgetItem,
+  generateDashboard,
   ingestSource,
   prepareConsolidation,
   readAudit,
@@ -169,6 +170,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
             "status",
             "doctor",
             "audit",
+            "dashboard",
             "pause",
             "resume",
             "consolidate_prepare",
@@ -267,6 +269,7 @@ export async function callMcpTool(
         }
 
         const embedder = await resolveOptionalEmbedder(ctx);
+        const cfg = await ctx.store.getConfig();
         const res = await ctx.index.search(
           {
             query,
@@ -276,9 +279,14 @@ export async function callMcpTool(
             topK: typeof args.top_k === "number" ? args.top_k : undefined,
             includeHistory: args.include_history === true,
             includeRaw: args.include_raw === true,
+            hotWindowDays: cfg.loop.hot_window_days,
           },
           embedder,
         );
+
+        if (res.hits.length > 0) {
+          ctx.index.recordRecall(res.hits.slice(0, 3).map((h) => h.id));
+        }
 
         await recordAudit(ctx.store, {
           action: "search",
@@ -403,6 +411,14 @@ export async function callMcpTool(
         if (action === "audit") {
           const limit = typeof args.limit === "number" ? args.limit : 20;
           return textResult(await readAudit(ctx.store, limit));
+        }
+        if (action === "dashboard") {
+          const report = await generateDashboard(ctx.store, ctx.index);
+          const snap = await ctx.store.storage.read(report.path);
+          return textResult({
+            report,
+            markdown: snap?.content ?? "",
+          });
         }
         if (action === "pause") {
           const reason = typeof args.reason === "string" ? args.reason : undefined;

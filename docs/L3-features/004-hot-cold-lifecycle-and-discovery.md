@@ -1,7 +1,7 @@
 # L3 功能需求：004 热冷生命周期、防碎片更新与知识驾驶舱
 
-> 层级：L3 功能需求（按迭代新增）
-> 状态：待实现
+> 层级：L3 功能需求（已交付归档）
+> 状态：已交付
 > 上位对齐：L1 [宪法](../L1-constitution/constitution.md)（第 2、3、9、10 条）· L2 [产品设计](../L2-design/product-design.md)（§3、§6）· L2 [系统架构](../L2-design/system-architecture.md)
 
 ---

@@ -228,6 +228,7 @@ export interface FirstTurnPreRecallOptions {
   minScore?: number | undefined;
   maxTokens?: number | undefined;
   topK?: number | undefined;
+  now?: Date | undefined;
 }
 
 export interface FirstTurnPreRecallResult {
@@ -273,6 +274,9 @@ export async function assembleFirstTurnPreRecall(
       topK: topK + exclude.size + 2,
       includeHistory: false,
       includeRaw: false,
+      hotOnly: true,
+      hotWindowDays: config.loop.hot_window_days,
+      nowMs: options.now?.getTime(),
     },
     embedder,
   );

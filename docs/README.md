@@ -25,4 +25,4 @@
 - [L3-features/001-core-storage-and-hybrid-index.md](L3-features/001-core-storage-and-hybrid-index.md) — 核心存储、混合检索、CLI 与 MCP 基础能力（已交付）
 - [L3-features/002-knowledge-loop-and-source-affinity.md](L3-features/002-knowledge-loop-and-source-affinity.md) — 无人值守闭环、偏好自动晋升与来源亲和分桶（已交付）
 - [L3-features/003-cross-harness-adapters-and-acceptance.md](L3-features/003-cross-harness-adapters-and-acceptance.md) — 三大宿主适配安装与端到端验收（已交付）
-- [L3-features/004-hot-cold-lifecycle-and-discovery.md](L3-features/004-hot-cold-lifecycle-and-discovery.md) — 热冷生命周期、防碎片更新与知识驾驶舱（待实现）
+- [L3-features/004-hot-cold-lifecycle-and-discovery.md](L3-features/004-hot-cold-lifecycle-and-discovery.md) — 热冷生命周期、防碎片更新与知识驾驶舱（已交付）

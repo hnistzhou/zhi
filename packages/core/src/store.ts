@@ -42,6 +42,9 @@ export const DEFAULT_CONFIG: ZhiConfig = {
     candidate_ttl_days: 30,
     daily_hour: 23,
     weekly_day: 0,
+    hot_window_days: 90,
+    cold_retire_days: 365,
+    index_hot_limit: 20,
   },
 };
 
@@ -347,7 +350,14 @@ export class ZhiStore {
           DEFAULT_CONFIG.loop.candidate_ttl_days,
         daily_hour: parsed.loop?.daily_hour ?? DEFAULT_CONFIG.loop.daily_hour,
         weekly_day: parsed.loop?.weekly_day ?? DEFAULT_CONFIG.loop.weekly_day,
+        hot_window_days:
+          parsed.loop?.hot_window_days ?? DEFAULT_CONFIG.loop.hot_window_days,
+        cold_retire_days:
+          parsed.loop?.cold_retire_days ?? DEFAULT_CONFIG.loop.cold_retire_days,
+        index_hot_limit:
+          parsed.loop?.index_hot_limit ?? DEFAULT_CONFIG.loop.index_hot_limit,
       },
+      ...(Array.isArray(parsed.spaces) ? { spaces: parsed.spaces.map(String) } : {}),
     };
   }
 
@@ -544,7 +554,13 @@ export class ZhiStore {
     for (const prefix of mdPrefixes) {
       const files = await this.storage.list(prefix);
       for (const file of files) {
-        if (!file.path.endsWith(".md") || file.path === "wiki/log.md") continue;
+        if (
+          !file.path.endsWith(".md") ||
+          file.path === "wiki/log.md" ||
+          file.path === "wiki/_dashboard.md"
+        ) {
+          continue;
+        }
         const snap = await this.storage.read(file.path);
         if (!snap) continue;
         try {

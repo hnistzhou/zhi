@@ -31,6 +31,9 @@ export interface SearchOptions {
   topK?: number | undefined;
   includeHistory?: boolean | undefined;
   includeRaw?: boolean | undefined;
+  hotOnly?: boolean | undefined;
+  hotWindowDays?: number | undefined;
+  nowMs?: number | undefined;
 }
 
 export interface SearchHit {
@@ -50,6 +53,20 @@ export interface SearchHit {
   updatedAt: string;
   score: number;
   matchedVia: Array<"bm25" | "vector" | "graph">;
+  temperature: "hot" | "cold";
+  recallCount: number;
+  lastRecalledAt: string | null;
+}
+
+export interface DocTelemetry {
+  recallCount: number;
+  lastRecalledAt: string | null;
+}
+
+export interface DuplicateCandidatePair {
+  docA: { id: string; path: string; title: string; scope: string };
+  docB: { id: string; path: string; title: string; scope: string };
+  similarity: number;
 }
 
 export interface SearchResponse {
@@ -161,6 +178,29 @@ function computeRecencyMultiplier(updatedAtIso: string, nowMs: number): number {
   return 0.85 + 0.4 / (1 + ageDays / 45);
 }
 
+export function isDocumentHot(params: {
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastRecalledAt: string | null;
+  hotWindowDays: number;
+  nowMs: number;
+}): boolean {
+  if (params.pinned) return true;
+  const windowMs = Math.max(1, params.hotWindowDays) * 86_400_000;
+  const timestamps = [
+    Date.parse(params.updatedAt),
+    Date.parse(params.createdAt),
+    params.lastRecalledAt ? Date.parse(params.lastRecalledAt) : Number.NaN,
+  ];
+  for (const ts of timestamps) {
+    if (!Number.isNaN(ts) && params.nowMs - ts <= windowMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function computeScopeMultiplier(
   docScope: string,
   currentSpace?: ScopeRef,
@@ -222,6 +262,187 @@ export class ZhiIndex {
     };
   }
 
+  recordRecall(docIds: string[], nowIso: string = new Date().toISOString()): void {
+    const unique = Array.from(new Set(docIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return;
+    const stmt = this.db.query(
+      `INSERT INTO doc_telemetry (doc_id, recall_count, last_recalled_at)
+       VALUES (?, 1, ?)
+       ON CONFLICT(doc_id) DO UPDATE SET
+         recall_count = doc_telemetry.recall_count + 1,
+         last_recalled_at = CASE
+           WHEN doc_telemetry.last_recalled_at IS NULL OR excluded.last_recalled_at > doc_telemetry.last_recalled_at
+           THEN excluded.last_recalled_at
+           ELSE doc_telemetry.last_recalled_at
+         END`,
+    );
+    const tx = this.db.transaction(() => {
+      for (const id of unique) {
+        stmt.run(id, nowIso);
+      }
+    });
+    tx();
+  }
+
+  getTelemetry(docId: string): DocTelemetry {
+    const row = this.db
+      .query("SELECT recall_count, last_recalled_at FROM doc_telemetry WHERE doc_id = ?")
+      .get(docId) as { recall_count: number; last_recalled_at: string | null } | null;
+    return {
+      recallCount: row?.recall_count ?? 0,
+      lastRecalledAt: row?.last_recalled_at ?? null,
+    };
+  }
+
+  getAllTelemetry(): Map<string, DocTelemetry> {
+    const rows = this.db
+      .query("SELECT doc_id, recall_count, last_recalled_at FROM doc_telemetry")
+      .all() as Array<{
+      doc_id: string;
+      recall_count: number;
+      last_recalled_at: string | null;
+    }>;
+    const map = new Map<string, DocTelemetry>();
+    for (const r of rows) {
+      map.set(r.doc_id, {
+        recallCount: r.recall_count,
+        lastRecalledAt: r.last_recalled_at,
+      });
+    }
+    return map;
+  }
+
+  getTopRecalled(limit: number = 10): Array<{
+    id: string;
+    uri: string;
+    path: string;
+    title: string;
+    kind: string;
+    scope: string;
+    recallCount: number;
+    lastRecalledAt: string | null;
+  }> {
+    const rows = this.db
+      .query(
+        `SELECT d.id, d.uri, d.path, d.title, d.kind, d.scope,
+                t.recall_count, t.last_recalled_at
+         FROM doc_telemetry t
+         JOIN documents d ON d.id = t.doc_id
+         WHERE d.status = 'active' AND d.kind NOT IN ('raw', 'index') AND t.recall_count > 0
+         ORDER BY t.recall_count DESC, t.last_recalled_at DESC
+         LIMIT ?`,
+      )
+      .all(limit) as Array<{
+      id: string;
+      uri: string;
+      path: string;
+      title: string;
+      kind: string;
+      scope: string;
+      recall_count: number;
+      last_recalled_at: string | null;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      uri: r.uri,
+      path: r.path,
+      title: r.title,
+      kind: r.kind,
+      scope: r.scope,
+      recallCount: r.recall_count,
+      lastRecalledAt: r.last_recalled_at,
+    }));
+  }
+
+  hasActiveIncomingWikilinks(
+    docId: string,
+    docPath: string,
+    docUri: string,
+  ): boolean {
+    const slug = docPath.toLowerCase().replace(/\.md$/i, "");
+    const segments = slug.split("/");
+    const linkKeys = new Set<string>([`link:${docUri.toLowerCase()}`]);
+    for (let i = 0; i < segments.length; i++) {
+      linkKeys.add(`link:${segments.slice(i).join("/")}`);
+    }
+    const keyList = Array.from(linkKeys);
+    const placeholders = keyList.map(() => "?").join(", ");
+    const row = this.db
+      .query(
+        `SELECT 1 AS hit
+         FROM relations r
+         JOIN documents d ON d.id = r.src_id
+         WHERE r.src_id != ?
+           AND d.status = 'active'
+           AND d.kind != 'index'
+           AND r.rel_type = 'wikilink'
+           AND r.dst_key IN (${placeholders})
+         LIMIT 1`,
+      )
+      .get(docId, ...keyList) as { hit: number } | null;
+    return row !== null;
+  }
+
+  /**
+   * Detect pairs of active wiki documents with high embedding cosine similarity
+   * so weekly maintenance and /zhi-garden can flag duplicate fragments.
+   */
+  findDuplicateCandidates(options?: {
+    minSimilarity?: number | undefined;
+    limit?: number | undefined;
+  }): DuplicateCandidatePair[] {
+    const minSim = options?.minSimilarity ?? 0.88;
+    const limit = options?.limit ?? 20;
+
+    const rows = this.db
+      .query(
+        `SELECT d.id, d.path, d.title, d.scope, e.dims, e.vector
+         FROM documents d
+         JOIN chunks c ON c.doc_id = d.id AND c.chunk_index = 0
+         JOIN chunk_embeddings e ON e.chunk_id = c.chunk_id
+         WHERE d.status = 'active'
+           AND d.path LIKE 'wiki/%'
+           AND d.kind NOT IN ('index', 'raw')`,
+      )
+      .all() as Array<{
+      id: string;
+      path: string;
+      title: string;
+      scope: string;
+      dims: number;
+      vector: Uint8Array;
+    }>;
+
+    const parsed = rows.map((r) => ({
+      id: r.id,
+      path: r.path,
+      title: r.title,
+      scope: r.scope,
+      dims: r.dims,
+      vec: bufferToFloat32(r.vector),
+    }));
+
+    const pairs: DuplicateCandidatePair[] = [];
+    for (let i = 0; i < parsed.length; i++) {
+      const a = parsed[i]!;
+      for (let j = i + 1; j < parsed.length; j++) {
+        const b = parsed[j]!;
+        if (a.dims !== b.dims) continue;
+        const sim = cosineSimilarity(a.vec, b.vec);
+        if (sim >= minSim) {
+          pairs.push({
+            docA: { id: a.id, path: a.path, title: a.title, scope: a.scope },
+            docB: { id: b.id, path: b.path, title: b.title, scope: b.scope },
+            similarity: Number(sim.toFixed(4)),
+          });
+        }
+      }
+    }
+
+    pairs.sort((x, y) => y.similarity - x.similarity);
+    return pairs.slice(0, limit);
+  }
+
   removePath(logicalPath: string): void {
     const existing = this.db
       .query("SELECT id FROM documents WHERE path = ?")
@@ -237,7 +458,11 @@ export class ZhiIndex {
     logicalPath: string,
     embedder?: EmbeddingProvider,
   ): Promise<{ chunks: number; embeddings: number; relations: number } | null> {
-    if (!logicalPath.endsWith(".md") || logicalPath === "wiki/log.md") {
+    if (
+      !logicalPath.endsWith(".md") ||
+      logicalPath === "wiki/log.md" ||
+      logicalPath === "wiki/_dashboard.md"
+    ) {
       return null;
     }
 
@@ -462,7 +687,11 @@ export class ZhiIndex {
     for (const prefix of INDEXABLE_PREFIXES) {
       const files = await store.storage.list(prefix);
       for (const entry of files) {
-        if (!entry.path.endsWith(".md") || entry.path === "wiki/log.md") {
+        if (
+          !entry.path.endsWith(".md") ||
+          entry.path === "wiki/log.md" ||
+          entry.path === "wiki/_dashboard.md"
+        ) {
           continue;
         }
         try {
@@ -475,6 +704,36 @@ export class ZhiIndex {
           }
         } catch {
           skippedFiles.push(entry.path);
+        }
+      }
+    }
+
+    // Best-effort restore recall telemetry from staging/audit/*.jsonl if telemetry table is empty
+    const existingTelemetryCount = (
+      this.db.query("SELECT COUNT(*) as c FROM doc_telemetry").get() as { c: number }
+    ).c;
+    if (existingTelemetryCount === 0) {
+      const auditFiles = (await store.storage.list("staging/audit")).filter((f) =>
+        f.path.endsWith(".jsonl"),
+      );
+      for (const af of auditFiles) {
+        const snap = await store.storage.read(af.path);
+        if (!snap) continue;
+        for (const line of snap.content.split("\n")) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const ev = JSON.parse(trimmed) as {
+              action?: string;
+              refs?: string[];
+              timestamp?: string;
+            };
+            if (ev.action === "search" && Array.isArray(ev.refs) && ev.refs.length > 0) {
+              this.recordRecall(ev.refs, ev.timestamp ?? new Date().toISOString());
+            }
+          } catch {
+            // Skip malformed audit line
+          }
         }
       }
     }
@@ -501,7 +760,12 @@ export class ZhiIndex {
     };
   }
 
-  private matchesFilters(doc: DocRow, options: SearchOptions): boolean {
+  private matchesFilters(
+    doc: DocRow,
+    options: SearchOptions,
+    telemetryMap: Map<string, DocTelemetry>,
+    nowMs: number,
+  ): boolean {
     if (!options.includeHistory && (doc.status === "superseded" || doc.status === "retired")) {
       return false;
     }
@@ -516,6 +780,22 @@ export class ZhiIndex {
         return false;
       }
     }
+    if (options.hotOnly) {
+      const tel = telemetryMap.get(doc.id);
+      const hotWindowDays = options.hotWindowDays ?? 90;
+      if (
+        !isDocumentHot({
+          pinned: doc.pinned === 1,
+          createdAt: doc.created_at,
+          updatedAt: doc.updated_at,
+          lastRecalledAt: tel?.lastRecalledAt ?? null,
+          hotWindowDays,
+          nowMs,
+        })
+      ) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -524,7 +804,9 @@ export class ZhiIndex {
     embedder?: EmbeddingProvider,
   ): Promise<SearchResponse> {
     const topK = Math.max(1, Math.min(50, options.topK ?? 8));
-    const nowMs = Date.now();
+    const nowMs = options.nowMs ?? Date.now();
+    const hotWindowDays = options.hotWindowDays ?? 90;
+    const telemetryMap = this.getAllTelemetry();
 
     const docMap = new Map<string, DocRow>();
     const allDocs = this.db.query("SELECT * FROM documents").all() as DocRow[];
@@ -575,7 +857,11 @@ export class ZhiIndex {
       const seenBm25 = new Set<string>();
       for (const row of ftsRows) {
         const doc = docMap.get(row.doc_id);
-        if (!doc || !this.matchesFilters(doc, options) || seenBm25.has(row.doc_id)) {
+        if (
+          !doc ||
+          !this.matchesFilters(doc, options, telemetryMap, nowMs) ||
+          seenBm25.has(row.doc_id)
+        ) {
           continue;
         }
         seenBm25.add(row.doc_id);
@@ -620,7 +906,7 @@ export class ZhiIndex {
           const bestPerDoc = new Map<string, { sim: number; content: string }>();
           for (const row of embRows) {
             const doc = docMap.get(row.doc_id);
-            if (!doc || !this.matchesFilters(doc, options)) continue;
+            if (!doc || !this.matchesFilters(doc, options, telemetryMap, nowMs)) continue;
             const sim = cosineSimilarity(qVec, bufferToFloat32(row.vector));
             if (sim <= 0.1) continue;
             const prev = bestPerDoc.get(row.doc_id);
@@ -681,7 +967,10 @@ export class ZhiIndex {
       const rankedGraph = Array.from(graphCandidates.entries())
         .filter(([id]) => {
           const doc = docMap.get(id);
-          return doc !== undefined && this.matchesFilters(doc, options);
+          return (
+            doc !== undefined &&
+            this.matchesFilters(doc, options, telemetryMap, nowMs)
+          );
         })
         .sort((a, b) => b[1] - a[1]);
 
@@ -711,7 +1000,20 @@ export class ZhiIndex {
             ? 0.8
             : 0.4; // superseded / retired (only present when includeHistory=true)
 
-      const finalScore = Number((baseRrf * recencyMult * scopeMult * statusMult).toFixed(6));
+      const tel = telemetryMap.get(docId);
+      const hot = isDocumentHot({
+        pinned: doc.pinned === 1,
+        createdAt: doc.created_at,
+        updatedAt: doc.updated_at,
+        lastRecalledAt: tel?.lastRecalledAt ?? null,
+        hotWindowDays,
+        nowMs,
+      });
+      const hotMult = hot ? (tel && tel.recallCount > 0 ? 1.15 : 1.1) : 0.85;
+
+      const finalScore = Number(
+        (baseRrf * recencyMult * scopeMult * statusMult * hotMult).toFixed(6),
+      );
 
       scoredHits.push({
         id: doc.id,
@@ -730,6 +1032,9 @@ export class ZhiIndex {
         updatedAt: doc.updated_at,
         score: finalScore,
         matchedVia: Array.from(matchedVia.get(docId) ?? []),
+        temperature: hot ? "hot" : "cold",
+        recallCount: tel?.recallCount ?? 0,
+        lastRecalledAt: tel?.lastRecalledAt ?? null,
       });
     }
 
@@ -747,7 +1052,10 @@ export class ZhiIndex {
     };
   }
 
-  readDocument(idOrUriOrPath: string): ReadResult | null {
+  readDocument(
+    idOrUriOrPath: string,
+    options?: { recordRecall?: boolean | undefined; now?: Date | undefined },
+  ): ReadResult | null {
     const clean = idOrUriOrPath.replace(/^raw:/, "").trim();
     const doc = this.db
       .query(
@@ -758,6 +1066,10 @@ export class ZhiIndex {
       .get(clean, idOrUriOrPath.trim(), idOrUriOrPath.trim()) as DocRow | null;
 
     if (!doc) return null;
+
+    if (options?.recordRecall !== false) {
+      this.recordRecall([doc.id], (options?.now ?? new Date()).toISOString());
+    }
 
     const outgoingLinks = extractWikiLinks(doc.body);
     const slug = doc.path.toLowerCase().replace(/\.md$/i, "");

@@ -13,7 +13,11 @@ import {
   writeDocumentAsAi,
   writeDocumentAsHuman,
 } from "@zhi/core";
-import type { EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
+import {
+  type EmbeddingProvider,
+  type ZhiIndex,
+  isDocumentHot,
+} from "@zhi/index-sqlite";
 import {
   type ProfileCandidateKind,
   loadProfileCandidates,
@@ -234,14 +238,30 @@ export async function refreshWikiIndexes(
   index: ZhiIndex | null,
   now: Date = new Date(),
 ): Promise<void> {
+  const config = await store.getConfig();
+  const hotWindowDays = config.loop.hot_window_days;
+  const hotLimit = Math.max(1, config.loop.index_hot_limit);
+  const nowMs = now.getTime();
+  const telemetryMap = index ? index.getAllTelemetry() : new Map();
+
   const wikiFiles = await store.storage.list("wiki");
-  const spaces = new Map<string, Array<{ path: string; title: string; kind: string }>>();
+  interface IndexEntry {
+    path: string;
+    title: string;
+    kind: string;
+    pinned: boolean;
+    hot: boolean;
+    recallCount: number;
+    updatedAt: string;
+  }
+  const spaces = new Map<string, IndexEntry[]>();
 
   for (const file of wikiFiles) {
     if (
       !file.path.endsWith(".md") ||
       file.path === "wiki/index.md" ||
       file.path === "wiki/log.md" ||
+      file.path === "wiki/_dashboard.md" ||
       file.path.endsWith("/_index.md")
     ) {
       continue;
@@ -259,22 +279,45 @@ export async function refreshWikiIndexes(
           .slice(2)
           .trim() ?? path.basename(file.path, ".md");
       const space = spaceSlugFromScope(doc.frontmatter.scope);
+      const tel = telemetryMap.get(doc.frontmatter.id);
+      const hot = isDocumentHot({
+        pinned: doc.frontmatter.pinned,
+        createdAt: doc.frontmatter.created_at,
+        updatedAt: doc.frontmatter.updated_at,
+        lastRecalledAt: tel?.lastRecalledAt ?? null,
+        hotWindowDays,
+        nowMs,
+      });
       if (!spaces.has(space)) spaces.set(space, []);
       spaces.get(space)!.push({
         path: file.path,
         title: titleLine,
         kind: doc.frontmatter.kind,
+        pinned: doc.frontmatter.pinned,
+        hot,
+        recallCount: tel?.recallCount ?? 0,
+        updatedAt: doc.frontmatter.updated_at,
       });
     } catch {
       // Skip invalid files
     }
   }
 
+  const sortByHotPriority = (a: IndexEntry, b: IndexEntry): number => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.recallCount !== b.recallCount) return b.recallCount - a.recallCount;
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt.localeCompare(a.updatedAt);
+    return a.path.localeCompare(b.path);
+  };
+
   const nowIso = now.toISOString();
   const topLines: string[] = ["# Zhi Wiki Index", "", "## Spaces"];
 
   for (const [space, entries] of Array.from(spaces.entries()).sort()) {
-    entries.sort((a, b) => a.path.localeCompare(b.path));
+    const hotEntries = entries.filter((e) => e.hot).sort(sortByHotPriority);
+    const visibleHot = hotEntries.slice(0, hotLimit);
+    const hiddenCount = entries.length - visibleHot.length;
+
     if (space !== "general") {
       const subIndexPath = `wiki/spaces/${space}/_index.md`;
       const existingSub = await store.storage.read(subIndexPath);
@@ -291,11 +334,18 @@ export async function refreshWikiIndexes(
       const bodyLines = [
         `# Space: ${space}`,
         "",
-        ...entries.map((e) => {
+        ...visibleHot.map((e) => {
           const rel = e.path.replace(`wiki/spaces/${space}/`, "").replace(/\.md$/, "");
-          return `- [${e.kind}] [[${rel}|${e.title}]]`;
+          const pinTag = e.pinned ? " [pinned]" : "";
+          return `- [${e.kind}]${pinTag} [[${rel}|${e.title}]]`;
         }),
       ];
+      if (hiddenCount > 0) {
+        bodyLines.push(
+          "",
+          `…（另有 ${hiddenCount} 篇历史或低频页未展开，可用 \`zhi_search\` 查阅全部）`,
+        );
+      }
 
       await writeDocumentAsAi(
         store.storage,
@@ -322,12 +372,17 @@ export async function refreshWikiIndexes(
         now,
       );
       if (index) await index.upsertFile(store, subIndexPath);
-      topLines.push(`- [[spaces/${space}/_index|${space}]] (${entries.length} pages)`);
+      topLines.push(
+        `- [[spaces/${space}/_index|${space}]] (${entries.length} pages, ${hotEntries.length} hot)`,
+      );
     }
   }
 
   topLines.push("", "## General");
-  const generalEntries = spaces.get("general") ?? [];
+  const generalEntries = (spaces.get("general") ?? [])
+    .filter((e) => e.hot)
+    .sort(sortByHotPriority)
+    .slice(0, hotLimit);
   for (const e of generalEntries) {
     const rel = e.path.replace("wiki/", "").replace(/\.md$/, "");
     topLines.push(`- [${e.kind}] [[${rel}|${e.title}]]`);
@@ -643,6 +698,7 @@ export interface ExtractedProposal {
   supersedes?: string[];
   sources: string[];
   ttl_days?: number | null;
+  update_target_id?: string | null;
 }
 
 export interface ConsolidationExtractionPayload {
@@ -811,9 +867,10 @@ Rules:
    - "active": short-term ongoing focus (include ttl_days, e.g. 14)
    - "task": completed key task retrospective
    - "concept" / "decision" / "playbook": durable wiki knowledge (decisions explain why; playbooks explain how-to / pitfalls)
-4. If a new decision or fact contradicts an existing active item ID provided in context, put the old ID in "supersedes".
+4. Prefer updating an existing active wiki page instead of creating duplicate fragments: if an item expands an existing page listed in the active wiki catalog, set "update_target_id" to that page's ID; otherwise set "update_target_id": null.
+5. If a new decision or fact contradicts an existing active item ID provided in context, put the old ID in "supersedes" (and set "update_target_id": null).
 
-Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days" }]}.`;
+Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days", "update_target_id" }]}.`;
 
 interface BucketMaterialized {
   inboxPaths: string[];
@@ -893,22 +950,117 @@ async function materializeInboxBucket(
   };
 }
 
+async function listActiveWikiCatalog(
+  store: ZhiStore,
+  limitPerSpace: number = 40,
+): Promise<string[]> {
+  const wikiFiles = await store.storage.list("wiki");
+  const bySpace = new Map<string, string[]>();
+
+  for (const file of wikiFiles) {
+    if (
+      !file.path.endsWith(".md") ||
+      file.path === "wiki/index.md" ||
+      file.path === "wiki/log.md" ||
+      file.path === "wiki/_dashboard.md" ||
+      file.path.endsWith("/_index.md")
+    ) {
+      continue;
+    }
+    const snap = await store.storage.read(file.path);
+    if (!snap) continue;
+    try {
+      const doc = parseMarkdownDocument(snap.content);
+      if (doc.frontmatter.status !== "active") continue;
+      const title =
+        doc.body
+          .split("\n")
+          .find((l) => l.trim().startsWith("# "))
+          ?.trim()
+          .slice(2)
+          .trim() ?? path.basename(file.path, ".md");
+      const spaceKey = doc.frontmatter.scope;
+      const list = bySpace.get(spaceKey) ?? [];
+      if (list.length < limitPerSpace) {
+        list.push(
+          `- id=${doc.frontmatter.id} | kind=${doc.frontmatter.kind} | scope=${doc.frontmatter.scope} | title="${title}"`,
+        );
+        bySpace.set(spaceKey, list);
+      }
+    } catch {
+      // Skip invalid files
+    }
+  }
+
+  return Array.from(bySpace.values()).flat();
+}
+
+async function findWikiDocById(
+  store: ZhiStore,
+  targetId: string,
+): Promise<{ path: string; doc: ZhiDocument } | null> {
+  const cleanId = targetId.trim();
+  if (!cleanId) return null;
+  const wikiFiles = await store.storage.list("wiki");
+  for (const file of wikiFiles) {
+    if (
+      !file.path.endsWith(".md") ||
+      file.path === "wiki/log.md" ||
+      file.path === "wiki/_dashboard.md"
+    ) {
+      continue;
+    }
+    const snap = await store.storage.read(file.path);
+    if (!snap) continue;
+    try {
+      const doc = parseMarkdownDocument(snap.content);
+      if (doc.frontmatter.id === cleanId && doc.frontmatter.status === "active") {
+        return { path: file.path, doc };
+      }
+    } catch {
+      // Skip invalid files
+    }
+  }
+  return null;
+}
+
 async function buildConsolidationUserPrompt(
   store: ZhiStore,
   rawSummariesForPrompt: string[],
 ): Promise<{ userPrompt: string; existingCandidatesCount: number }> {
-  const existingCandidates = await loadProfileCandidates(store);
-  const candidateContext =
-    existingCandidates.length > 0
-      ? `\n\nExisting pending profile candidates (reuse exact title if a new observation matches one of these):\n${existingCandidates
-          .map(
-            (c) =>
-              `- [${c.kind}] title="${c.title}" (count=${c.evidence_count}): ${c.statement}`,
-          )
-          .join("\n")}\n\n`
-      : "";
+  const [config, existingCandidates, wikiCatalog] = await Promise.all([
+    store.getConfig(),
+    loadProfileCandidates(store),
+    listActiveWikiCatalog(store),
+  ]);
+
+  const blocks: string[] = [];
+  if (config.spaces && config.spaces.length > 0) {
+    blocks.push(
+      `Configured topic spaces (use space:<slug> when relevant): ${config.spaces
+        .map((s) => (s.startsWith("space:") ? s : `space:${s}`))
+        .join(", ")}`,
+    );
+  }
+  if (existingCandidates.length > 0) {
+    blocks.push(
+      `Existing pending profile candidates (reuse exact title if a new observation matches one of these):\n${existingCandidates
+        .map(
+          (c) =>
+            `- [${c.kind}] title="${c.title}" (count=${c.evidence_count}): ${c.statement}`,
+        )
+        .join("\n")}`,
+    );
+  }
+  if (wikiCatalog.length > 0) {
+    blocks.push(
+      `Existing active wiki pages (prefer setting update_target_id to expand an existing page instead of creating a duplicate fragment):\n${wikiCatalog.join("\n")}`,
+    );
+  }
+
+  const preamble = blocks.length > 0 ? `${blocks.join("\n\n")}\n\n---\n\n` : "";
   return {
-    userPrompt: `${candidateContext}${rawSummariesForPrompt.join("\n\n---\n\n")}`,
+    userPrompt: `${preamble}${rawSummariesForPrompt.join("\n\n---\n\n")}`,
     existingCandidatesCount: existingCandidates.length,
   };
 }
@@ -1085,6 +1237,49 @@ async function applyExtractedPayload(
 
     if (wikiWriteCount >= MAX_WIKI_WRITES_PER_RUN) {
       continue;
+    }
+
+    // Update-in-Place: expand existing active wiki page instead of spawning duplicate fragments (L3-004)
+    if (item.update_target_id && (!item.supersedes || item.supersedes.length === 0)) {
+      const existingHit = await findWikiDocById(store, item.update_target_id);
+      if (existingHit) {
+        const mergedDoc: ZhiDocument = {
+          frontmatter: {
+            ...existingHit.doc.frontmatter,
+            sources: Array.from(
+              new Set([...existingHit.doc.frontmatter.sources, ...verifiedSources]),
+            ),
+            entities: Array.from(
+              new Set([
+                ...existingHit.doc.frontmatter.entities,
+                ...(item.entities ?? []),
+              ]),
+            ),
+            updated_at: nowIso,
+          },
+          body: `${existingHit.doc.body.trimEnd()}\n\n## Update (${nowIso.slice(0, 10)})\n\n${item.content.trim()}`,
+        };
+        try {
+          const res = await writeDocumentAsAi(
+            store.storage,
+            existingHit.path,
+            mergedDoc,
+            now,
+          );
+          if (res.outcome === "written") {
+            wikiWriteCount++;
+            writtenPaths.push(res.path);
+            if (index) {
+              await index.upsertFile(store, res.path, context.embedder);
+            }
+          } else {
+            conflictPaths.push(res.conflictPath);
+          }
+          continue;
+        } catch {
+          // Fall through to normal write on error
+        }
+      }
     }
 
     const safeScope = normalizeExtractedScope(item.scope, "personal");
@@ -1331,6 +1526,7 @@ export async function applyConsolidation(
     if (applied.writtenPaths.some((p) => p.startsWith("wiki/"))) {
       await refreshWikiIndexes(store, index, now);
     }
+    await generateDashboard(store, index, now);
 
     await appendWikiLog(
       store,
@@ -1530,12 +1726,22 @@ export async function consolidate(
       await store.storage.delete(emptyPath);
     }
 
-    // TTL decay sweep: retire expired, non-pinned documents (Constitution Rule 10)
+    // TTL decay sweep + weekly 365-day orphan cold retirement (Constitution Rule 10 & L3-004)
     const retiredExpired: string[] = [];
+    const telemetryMap = index ? index.getAllTelemetry() : new Map();
+    const coldRetireDays = config.loop.cold_retire_days;
     for (const prefix of ["working", "wiki"] as const) {
       const files = await store.storage.list(prefix);
       for (const file of files) {
-        if (!file.path.endsWith(".md") || file.path === "wiki/log.md") continue;
+        if (
+          !file.path.endsWith(".md") ||
+          file.path === "wiki/log.md" ||
+          file.path === "wiki/_dashboard.md" ||
+          file.path === "wiki/index.md" ||
+          file.path.endsWith("/_index.md")
+        ) {
+          continue;
+        }
         const snap = await store.storage.read(file.path);
         if (!snap) continue;
         let doc: ZhiDocument;
@@ -1544,16 +1750,46 @@ export async function consolidate(
         } catch {
           continue;
         }
-        if (
-          doc.frontmatter.status !== "active" ||
-          doc.frontmatter.pinned ||
-          doc.frontmatter.ttl_days === null
-        ) {
+        if (doc.frontmatter.status !== "active" || doc.frontmatter.pinned) {
           continue;
         }
-        const ageDays =
-          (now.getTime() - Date.parse(doc.frontmatter.updated_at)) / 86_400_000;
-        if (ageDays > doc.frontmatter.ttl_days) {
+
+        let shouldRetire = false;
+        if (doc.frontmatter.ttl_days !== null) {
+          const ageDays =
+            (now.getTime() - Date.parse(doc.frontmatter.updated_at)) / 86_400_000;
+          if (ageDays > doc.frontmatter.ttl_days) {
+            shouldRetire = true;
+          }
+        } else if (
+          mode === "weekly" &&
+          prefix === "wiki" &&
+          doc.frontmatter.kind !== "index"
+        ) {
+          const tel = telemetryMap.get(doc.frontmatter.id);
+          const updatedTs = Date.parse(doc.frontmatter.updated_at);
+          const recalledTs = tel?.lastRecalledAt
+            ? Date.parse(tel.lastRecalledAt)
+            : Number.NaN;
+          const lastActivityTs = Number.isNaN(recalledTs)
+            ? updatedTs
+            : Math.max(updatedTs, recalledTs);
+          const inactiveDays = (now.getTime() - lastActivityTs) / 86_400_000;
+          if (inactiveDays > coldRetireDays) {
+            const hasIncoming = index
+              ? index.hasActiveIncomingWikilinks(
+                  doc.frontmatter.id,
+                  file.path,
+                  doc.frontmatter.uri,
+                )
+              : false;
+            if (!hasIncoming) {
+              shouldRetire = true;
+            }
+          }
+        }
+
+        if (shouldRetire) {
           const nextDoc: ZhiDocument = {
             frontmatter: {
               ...doc.frontmatter,
@@ -1601,9 +1837,13 @@ export async function consolidate(
       }
     }
 
-    if (writtenPaths.some((p) => p.startsWith("wiki/"))) {
+    if (
+      writtenPaths.some((p) => p.startsWith("wiki/")) ||
+      retiredExpired.some((p) => p.startsWith("wiki/"))
+    ) {
       await refreshWikiIndexes(store, index, now);
     }
+    await generateDashboard(store, index, now);
 
     const deferredNotes = Object.entries(deferredHarnesses).map(
       ([h, count]) => `Deferred ${h} (${count} inbox file(s) awaiting in-host consolidation)`,
@@ -1671,7 +1911,8 @@ export interface LintIssue {
     | "missing_provenance"
     | "expired_ttl"
     | "unresolved_conflict"
-    | "superseded_missing_pointer";
+    | "superseded_missing_pointer"
+    | "duplicate_candidate";
   path: string;
   detail: string;
 }
@@ -1681,9 +1922,238 @@ export interface LintReport {
   issues: LintIssue[];
 }
 
+export interface DashboardReport {
+  path: string;
+  conflictsCount: number;
+  duplicatePairsCount: number;
+  recentCount: number;
+  topRecalledCount: number;
+  upcomingRetireCount: number;
+}
+
+/**
+ * Generate a derived, Obsidian-friendly pure Markdown dashboard at wiki/_dashboard.md (L3-004).
+ */
+export async function generateDashboard(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  now: Date = new Date(),
+): Promise<DashboardReport> {
+  const config = await store.getConfig();
+  const nowIso = now.toISOString();
+  const nowMs = now.getTime();
+  const hotWindowDays = config.loop.hot_window_days;
+  const coldRetireDays = config.loop.cold_retire_days;
+  const telemetryMap = index ? index.getAllTelemetry() : new Map();
+
+  const [conflicts, pendingByHarness, lint, wikiFiles] = await Promise.all([
+    store.storage.list("staging/conflicts"),
+    countPendingInboxByHarness(store),
+    lintStore(store, now, index),
+    store.storage.list("wiki"),
+  ]);
+
+  const duplicates = index
+    ? index.findDuplicateCandidates({ minSimilarity: 0.88, limit: 15 })
+    : [];
+  const topRecalled = index ? index.getTopRecalled(10) : [];
+
+  const recentDocs: Array<{ path: string; title: string; kind: string; updatedAt: string }> = [];
+  const upcomingRetire: Array<{ path: string; title: string; inactiveDays: number }> = [];
+  const spaceStats = new Map<string, { total: number; hot: number }>();
+
+  for (const file of wikiFiles) {
+    if (
+      !file.path.endsWith(".md") ||
+      file.path === "wiki/index.md" ||
+      file.path === "wiki/log.md" ||
+      file.path === "wiki/_dashboard.md" ||
+      file.path.endsWith("/_index.md")
+    ) {
+      continue;
+    }
+    const snap = await store.storage.read(file.path);
+    if (!snap) continue;
+    try {
+      const doc = parseMarkdownDocument(snap.content);
+      if (doc.frontmatter.status !== "active") continue;
+      const title =
+        doc.body
+          .split("\n")
+          .find((l) => l.trim().startsWith("# "))
+          ?.trim()
+          .slice(2)
+          .trim() ?? path.basename(file.path, ".md");
+      const tel = telemetryMap.get(doc.frontmatter.id);
+      const hot = isDocumentHot({
+        pinned: doc.frontmatter.pinned,
+        createdAt: doc.frontmatter.created_at,
+        updatedAt: doc.frontmatter.updated_at,
+        lastRecalledAt: tel?.lastRecalledAt ?? null,
+        hotWindowDays,
+        nowMs,
+      });
+
+      const space = spaceSlugFromScope(doc.frontmatter.scope);
+      const st = spaceStats.get(space) ?? { total: 0, hot: 0 };
+      st.total++;
+      if (hot) st.hot++;
+      spaceStats.set(space, st);
+
+      const updatedTs = Date.parse(doc.frontmatter.updated_at);
+      if (!Number.isNaN(updatedTs) && nowMs - updatedTs <= 7 * 86_400_000) {
+        recentDocs.push({
+          path: file.path,
+          title,
+          kind: doc.frontmatter.kind,
+          updatedAt: doc.frontmatter.updated_at,
+        });
+      }
+
+      if (!doc.frontmatter.pinned && doc.frontmatter.ttl_days === null) {
+        const recalledTs = tel?.lastRecalledAt
+          ? Date.parse(tel.lastRecalledAt)
+          : Number.NaN;
+        const lastActivityTs = Number.isNaN(recalledTs)
+          ? updatedTs
+          : Math.max(updatedTs, recalledTs);
+        const inactiveDays = Math.floor((nowMs - lastActivityTs) / 86_400_000);
+        if (inactiveDays >= coldRetireDays - 14) {
+          const hasIncoming = index
+            ? index.hasActiveIncomingWikilinks(
+                doc.frontmatter.id,
+                file.path,
+                doc.frontmatter.uri,
+              )
+            : false;
+          if (!hasIncoming) {
+            upcomingRetire.push({ path: file.path, title, inactiveDays });
+          }
+        }
+      }
+    } catch {
+      // Skip invalid files
+    }
+  }
+
+  recentDocs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  upcomingRetire.sort((a, b) => b.inactiveDays - a.inactiveDays);
+
+  const wikiLinkFor = (docPath: string, title: string): string => {
+    const rel = docPath.replace(/^wiki\//, "").replace(/\.md$/, "");
+    return `[[${rel}|${title}]]`;
+  };
+
+  const brokenLinks = lint.issues.filter((i) => i.code === "broken_wikilink");
+  const lines: string[] = [
+    "# Zhi Knowledge Dashboard",
+    "",
+    `> 自动派生视图 · 更新时间：${nowIso} · 热集窗口：${hotWindowDays} 天 · 孤立冷页软退休：${coldRetireDays} 天`,
+    "",
+    "## 1. 待关注（红灯项）",
+    "",
+  ];
+
+  if (conflicts.length === 0) {
+    lines.push("- **人工编辑冲突**：0");
+  } else {
+    lines.push(`- **人工编辑冲突（${conflicts.length}）**：`);
+    for (const c of conflicts.slice(0, 10)) {
+      lines.push(`  - \`${c.path}\``);
+    }
+  }
+
+  const pendingEntries = Object.entries(pendingByHarness);
+  if (pendingEntries.length === 0) {
+    lines.push("- **待沉淀队列**：0");
+  } else {
+    lines.push(
+      `- **待沉淀队列**：${pendingEntries.map(([h, s]) => `${h} (${s.count})`).join("、")}`,
+    );
+  }
+
+  if (duplicates.length === 0) {
+    lines.push("- **疑似重复碎片对（cosine ≥ 0.88）**：0");
+  } else {
+    lines.push(`- **疑似重复碎片对（${duplicates.length}）**：`);
+    for (const pair of duplicates) {
+      lines.push(
+        `  - (${pair.similarity}) ${wikiLinkFor(pair.docA.path, pair.docA.title)} ↔ ${wikiLinkFor(pair.docB.path, pair.docB.title)}`,
+      );
+    }
+  }
+
+  if (brokenLinks.length > 0) {
+    lines.push(`- **断链警告（${brokenLinks.length}）**：`);
+    for (const b of brokenLinks.slice(0, 10)) {
+      lines.push(`  - \`${b.path}\`: ${b.detail}`);
+    }
+  }
+
+  lines.push("", "## 2. 最近 7 天新增与更新", "");
+  if (recentDocs.length === 0) {
+    lines.push("- 暂无");
+  } else {
+    for (const d of recentDocs.slice(0, 15)) {
+      lines.push(
+        `- [${d.kind}] ${wikiLinkFor(d.path, d.title)} (${d.updatedAt.slice(0, 10)})`,
+      );
+    }
+  }
+
+  lines.push("", "## 3. 高频核心资产（Top Recalled）", "");
+  if (topRecalled.length === 0) {
+    lines.push("- 暂无召回记录（使用 `zhi_search` / `zhi_read` 后自动累积）");
+  } else {
+    for (const item of topRecalled) {
+      const ref = item.path.startsWith("wiki/")
+        ? wikiLinkFor(item.path, item.title)
+        : `\`${item.path}\` (${item.title})`;
+      lines.push(
+        `- [${item.kind}] ${ref} — 召回 ${item.recallCount} 次（最近：${item.lastRecalledAt?.slice(0, 10) ?? "-"}）`,
+      );
+    }
+  }
+
+  lines.push("", "## 4. 即将软退休的孤立冷页（未来 14 天内）", "");
+  if (upcomingRetire.length === 0) {
+    lines.push("- 暂无");
+  } else {
+    for (const u of upcomingRetire.slice(0, 15)) {
+      lines.push(
+        `- ${wikiLinkFor(u.path, u.title)}（已静默 ${u.inactiveDays} 天；如需长期保留请设 \`pinned: true\`）`,
+      );
+    }
+  }
+
+  lines.push("", "## 5. 空间分布（热 / 全部活跃）", "");
+  if (spaceStats.size === 0) {
+    lines.push("- 暂无活跃 Wiki 页面");
+  } else {
+    for (const [space, st] of Array.from(spaceStats.entries()).sort()) {
+      const link =
+        space === "general" ? "general" : `[[spaces/${space}/_index|${space}]]`;
+      lines.push(`- ${link}：${st.hot} 热 / ${st.total} 活跃`);
+    }
+  }
+
+  const dashboardPath = "wiki/_dashboard.md";
+  await store.storage.write(dashboardPath, `${lines.join("\n")}\n`);
+
+  return {
+    path: dashboardPath,
+    conflictsCount: conflicts.length,
+    duplicatePairsCount: duplicates.length,
+    recentCount: recentDocs.length,
+    topRecalledCount: topRecalled.length,
+    upcomingRetireCount: upcomingRetire.length,
+  };
+}
+
 export async function lintStore(
   store: ZhiStore,
   now: Date = new Date(),
+  index?: ZhiIndex | null,
 ): Promise<LintReport> {
   const issues: LintIssue[] = [];
   const allPaths = new Set<string>();
@@ -1692,7 +2162,13 @@ export async function lintStore(
   for (const prefix of ["profile", "working", "wiki"] as const) {
     const files = await store.storage.list(prefix);
     for (const file of files) {
-      if (!file.path.endsWith(".md") || file.path === "wiki/log.md") continue;
+      if (
+        !file.path.endsWith(".md") ||
+        file.path === "wiki/log.md" ||
+        file.path === "wiki/_dashboard.md"
+      ) {
+        continue;
+      }
       allPaths.add(file.path.toLowerCase().replace(/\.md$/i, ""));
       const snap = await store.storage.read(file.path);
       if (!snap) continue;
@@ -1770,6 +2246,19 @@ export async function lintStore(
       path: c.path,
       detail: "Pending AI proposal waiting for human reconciliation",
     });
+  }
+
+  // 6. High-similarity duplicate fragment candidates (L3-004)
+  if (index) {
+    const dups = index.findDuplicateCandidates({ minSimilarity: 0.88, limit: 20 });
+    for (const pair of dups) {
+      issues.push({
+        severity: "warn",
+        code: "duplicate_candidate",
+        path: pair.docA.path,
+        detail: `High similarity (${pair.similarity}) with ${pair.docB.path} ("${pair.docB.title}"); consider merging via /zhi-garden`,
+      });
+    }
   }
 
   return {

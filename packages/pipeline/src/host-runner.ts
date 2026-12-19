@@ -196,6 +196,7 @@ export const CONSOLIDATION_JSON_SCHEMA: Record<string, unknown> = {
           "supersedes",
           "sources",
           "ttl_days",
+          "update_target_id",
         ],
         properties: {
           title: { type: "string" },
@@ -219,6 +220,7 @@ export const CONSOLIDATION_JSON_SCHEMA: Record<string, unknown> = {
           supersedes: { type: "array", items: { type: "string" } },
           sources: { type: "array", items: { type: "string" } },
           ttl_days: { type: ["integer", "null"] },
+          update_target_id: { type: ["string", "null"] },
         },
       },
     },
