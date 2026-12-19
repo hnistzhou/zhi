@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${ZHI_REPO_ROOT:-$(cd "$SCRIPT_DIR/../../.." && pwd)}"
 MCP_ENTRY="$REPO_ROOT/packages/mcp/src/bin.ts"

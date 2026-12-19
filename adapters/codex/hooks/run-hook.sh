@@ -3,6 +3,7 @@ set -u
 if [ "${ZHI_CAPTURE_DISABLED:-0}" = "1" ] || [ "${ZHI_CAPTURE_DISABLED:-}" = "true" ]; then
   exit 0
 fi
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 EVENT="${1:-unknown}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${ZHI_REPO_ROOT:-$(cd "$SCRIPT_DIR/../../.." && pwd)}"

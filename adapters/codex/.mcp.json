@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "zhi": {
+      "type": "stdio",
       "command": "bash",
-      "args": ["${PLUGIN_ROOT}/hooks/run-mcp.sh"]
+      "args": ["./hooks/run-mcp.sh"],
+      "cwd": ".",
+      "env_vars": ["HOME", "PATH", "ZHI_HOME", "ZHI_REPO_ROOT"]
     }
   }
 }
