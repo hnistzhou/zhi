@@ -1,13 +1,40 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const name = "zhi";
-export const inject = ["tools"];
+export const inject = ["tools", "systemPrompt"];
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+let defineTool = null;
+try {
+  const mod = await import("@deepseek-ai/dsh-tools");
+  if (typeof mod.defineTool === "function") {
+    defineTool = mod.defineTool;
+  }
+} catch {
+  // Running outside DSH host (e.g. unit/conformance tests)
+}
+
+const __filename = realpathSync(fileURLToPath(import.meta.url));
+const __dirname = path.dirname(__filename);
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, "../../..");
+
+function resolveBunBinary(config = {}) {
+  const candidates = [
+    config.bunBin,
+    process.env.BUN_BIN,
+    path.join(os.homedir(), ".bun/bin/bun"),
+    "/opt/homebrew/bin/bun",
+    "/usr/local/bin/bun",
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "bun";
+}
 
 function resolveCliCommand(config = {}) {
   if (config.zhiBin) {
@@ -17,7 +44,7 @@ function resolveCliCommand(config = {}) {
   const cliEntry = path.join(repoRoot, "packages/cli/src/bin.ts");
   if (existsSync(cliEntry)) {
     return {
-      bin: config.bunBin || process.env.BUN_BIN || "bun",
+      bin: resolveBunBinary(config),
       prefixArgs: ["run", cliEntry],
     };
   }
@@ -30,7 +57,7 @@ export function runZhiCli(args, config = {}, options = {}) {
   if (config.home) {
     fullArgs.push("--home", config.home);
   }
-  const timeoutMs = options.timeoutMs ?? 5000;
+  const timeoutMs = options.timeoutMs ?? 8000;
 
   return new Promise((resolve, reject) => {
     const child = execFile(
@@ -57,168 +84,232 @@ export function runZhiCli(args, config = {}, options = {}) {
   });
 }
 
-async function maybeWrapTool(spec) {
-  try {
-    const mod = await import("@deepseek-ai/dsh-tools");
-    if (typeof mod.defineTool === "function") {
-      return mod.defineTool(spec);
-    }
-  } catch {
-    // Allow running in conformance tests without @deepseek-ai/dsh-tools installed
-  }
-  return spec;
+function wrapTool(spec) {
+  return defineTool ? defineTool(spec) : spec;
 }
 
-const textOutput = { type: "string" };
+const textOutput = {
+  schema: { type: "string" },
+  render: (_args, value) => [{ type: "text", text: String(value ?? "") }],
+};
 
-export async function apply(ctx, config = {}) {
+function extractMessageText(message) {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content.trim();
+  if (Array.isArray(message.content)) {
+    return message.content
+      .map((part) => (typeof part?.text === "string" ? part.text : ""))
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+  }
+  return "";
+}
+
+export function apply(ctx, config = {}) {
   const autoContext = config.autoContext !== false;
   const autoCapture = config.autoCapture !== false;
 
-  const registerTool = async (spec) => {
-    const tool = await maybeWrapTool(spec);
-    ctx.tools.register(tool);
-  };
+  ctx.tools.register(
+    wrapTool({
+      name: "zhi_search",
+      description:
+        "Search personal memories, project decisions, playbooks, and wiki knowledge in zhi (BM25 + RAG + graph). Call zhi_read on a hit to inspect full content.",
+      parameters: {
+        query: { type: "string", description: "Search query", required: true },
+        scope: {
+          type: "string",
+          description: "Optional scope filter (personal or space:<slug>)",
+        },
+        kind: { type: "string", description: "Optional kind filter" },
+        top_k: { type: "integer", description: "Max results to return" },
+        include_history: {
+          type: "boolean",
+          description: "Include superseded or retired historical items",
+        },
+      },
+      output: textOutput,
+      async execute({ query, scope, kind, top_k, include_history }) {
+        const args = ["search", query, "--harness", "dsh", "--json"];
+        if (scope) args.push("--scope", scope);
+        if (kind) args.push("--kind", kind);
+        if (top_k) args.push("--top-k", String(top_k));
+        if (include_history) args.push("--history");
+        return runZhiCli(args, config);
+      },
+    }),
+  );
 
-  await registerTool({
-    name: "zhi_search",
-    description:
-      "Search personal memories, project decisions, playbooks, and wiki knowledge in zhi.",
-    parameters: {
-      query: { type: "string", description: "Search query", required: true },
-      scope: { type: "string", description: "Optional scope (personal or space:<slug>)" },
-      kind: { type: "string", description: "Optional kind filter" },
-      top_k: { type: "integer", description: "Max results" },
-      include_history: { type: "boolean", description: "Include superseded/retired items" },
-    },
-    output: textOutput,
-    async execute({ query, scope, kind, top_k, include_history }) {
-      const args = ["search", query, "--harness", "dsh", "--json"];
-      if (scope) args.push("--scope", scope);
-      if (kind) args.push("--kind", kind);
-      if (top_k) args.push("--top-k", String(top_k));
-      if (include_history) args.push("--history");
-      return runZhiCli(args, config);
-    },
-  });
+  ctx.tools.register(
+    wrapTool({
+      name: "zhi_read",
+      description:
+        "Read the full Markdown content, provenance sources, and graph links of a zhi memory, wiki page, or raw source.",
+      parameters: {
+        target: {
+          type: "string",
+          description: "ULID, zhi:// URI, raw:<id>, or logical path",
+          required: true,
+        },
+      },
+      output: textOutput,
+      async execute({ target }) {
+        return runZhiCli(["read", target, "--json"], config);
+      },
+    }),
+  );
 
-  await registerTool({
-    name: "zhi_read",
-    description: "Read a full zhi memory, wiki page, or raw source by id, uri, or path.",
-    parameters: {
-      target: { type: "string", description: "ULID, zhi:// URI, or logical path", required: true },
-    },
-    output: textOutput,
-    async execute({ target }) {
-      return runZhiCli(["read", target, "--json"], config);
-    },
-  });
+  ctx.tools.register(
+    wrapTool({
+      name: "zhi_remember",
+      description:
+        "Save a confirmed personal preference, active focus, project decision, playbook, or dialogue insight into zhi with raw provenance.",
+      parameters: {
+        title: { type: "string", description: "Short descriptive title", required: true },
+        content: { type: "string", description: "Concrete content to remember", required: true },
+        kind: {
+          type: "string",
+          description:
+            "One of: preference, interest, principle, active, daily, task, concept, decision, playbook",
+          required: true,
+        },
+        scope: { type: "string", description: "Optional scope (personal or space:<slug>)" },
+        supersedes: {
+          type: "string",
+          description: "Optional comma-separated older IDs superseded by this entry",
+        },
+      },
+      output: textOutput,
+      async execute({ title, content, kind, scope, supersedes }) {
+        const args = ["remember", "--title", title, "--kind", kind, "--text", content, "--json"];
+        if (scope) args.push("--scope", scope);
+        if (supersedes) args.push("--supersedes", supersedes);
+        return runZhiCli(args, config);
+      },
+    }),
+  );
 
-  await registerTool({
-    name: "zhi_remember",
-    description: "Save a confirmed preference, decision, playbook, active focus, or insight into zhi.",
-    parameters: {
-      title: { type: "string", description: "Short title", required: true },
-      content: { type: "string", description: "Concrete content", required: true },
-      kind: { type: "string", description: "Document kind", required: true },
-      scope: { type: "string", description: "Optional scope" },
-      supersedes: { type: "string", description: "Comma-separated old IDs superseded by this entry" },
-    },
-    output: textOutput,
-    async execute({ title, content, kind, scope, supersedes }) {
-      const args = ["remember", "--title", title, "--kind", kind, "--text", content, "--json"];
-      if (scope) args.push("--scope", scope);
-      if (supersedes) args.push("--supersedes", supersedes);
-      return runZhiCli(args, config);
-    },
-  });
+  ctx.tools.register(
+    wrapTool({
+      name: "zhi_ingest",
+      description:
+        "Ingest raw text, a local document (md/txt/html/docx/pdf), or a web URL into zhi raw archive and index it.",
+      parameters: {
+        target: { type: "string", description: "Local file path or web URL" },
+        text: { type: "string", description: "Raw text content" },
+        title: { type: "string", description: "Optional title" },
+        scope: { type: "string", description: "Optional scope (personal or space:<slug>)" },
+      },
+      output: textOutput,
+      async execute({ target, text, title, scope }) {
+        const args = ["ingest", "--json"];
+        if (text) args.push("--text", text);
+        else if (target) args.push(target);
+        if (title) args.push("--title", title);
+        if (scope) args.push("--scope", scope);
+        return runZhiCli(args, config);
+      },
+    }),
+  );
 
-  await registerTool({
-    name: "zhi_ingest",
-    description: "Ingest raw text, local file, or web URL into zhi raw layer.",
-    parameters: {
-      target: { type: "string", description: "Local file path or URL" },
-      text: { type: "string", description: "Raw text content" },
-      title: { type: "string", description: "Optional title" },
-      scope: { type: "string", description: "Optional scope" },
-    },
-    output: textOutput,
-    async execute({ target, text, title, scope }) {
-      const args = ["ingest", "--json"];
-      if (text) args.push("--text", text);
-      else if (target) args.push(target);
-      if (title) args.push("--title", title);
-      if (scope) args.push("--scope", scope);
-      return runZhiCli(args, config);
-    },
-  });
+  ctx.tools.register(
+    wrapTool({
+      name: "zhi_forget",
+      description: "Retire (default) or hard-delete a zhi memory or wiki entry.",
+      parameters: {
+        target: { type: "string", description: "ULID, zhi:// URI, or logical path", required: true },
+        hard: { type: "boolean", description: "Physically delete instead of retiring" },
+      },
+      output: textOutput,
+      async execute({ target, hard }) {
+        const args = ["forget", target, "--json"];
+        if (hard) args.push("--hard");
+        return runZhiCli(args, config);
+      },
+    }),
+  );
 
-  await registerTool({
-    name: "zhi_forget",
-    description: "Retire or hard-delete a zhi memory/wiki entry.",
-    parameters: {
-      target: { type: "string", description: "ULID, URI, or path", required: true },
-      hard: { type: "boolean", description: "Physically delete instead of retiring" },
-    },
-    output: textOutput,
-    async execute({ target, hard }) {
-      const args = ["forget", target, "--json"];
-      if (hard) args.push("--hard");
-      return runZhiCli(args, config);
-    },
-  });
-
-  await registerTool({
-    name: "zhi_status",
-    description: "Inspect zhi status, doctor health, audit log, or pause/resume capture.",
-    parameters: {
-      action: { type: "string", description: "status | doctor | audit | pause | resume" },
-      reason: { type: "string", description: "Optional pause reason" },
-    },
-    output: textOutput,
-    async execute({ action = "status", reason }) {
-      const args = [action, "--json"];
-      if (action === "pause" && reason) args.push("--reason", reason);
-      return runZhiCli(args, config);
-    },
-  });
+  ctx.tools.register(
+    wrapTool({
+      name: "zhi_status",
+      description:
+        "Inspect zhi store counts, doctor health, recall audit log, or pause/resume automatic capture.",
+      parameters: {
+        action: {
+          type: "string",
+          description: "One of: status, doctor, audit, pause, resume (default: status)",
+        },
+        reason: { type: "string", description: "Optional reason when pausing" },
+      },
+      output: textOutput,
+      async execute({ action = "status", reason }) {
+        const args = [action, "--json"];
+        if (action === "pause" && reason) args.push("--reason", reason);
+        return runZhiCli(args, config);
+      },
+    }),
+  );
 
   if (autoContext && typeof ctx.on === "function") {
     ctx.on("system-prompt/assemble", async (_input, context, next) => {
       const assembly = await next();
       if (context?.signal?.aborted) return assembly;
       try {
-        const text = await runZhiCli(["context"], config, { timeoutMs: 2000 });
+        const text = await runZhiCli(["context"], config, { timeoutMs: 2500 });
         if (!text) return assembly;
         return {
           ...assembly,
           contexts: [...(assembly.contexts ?? []), { name: "zhi:context", text }],
         };
       } catch {
-        // Fail-open (Constitution Rule 8)
         return assembly;
       }
     });
   }
 
   if (autoCapture && typeof ctx.on === "function") {
+    const turnBuffers = new WeakMap();
     ctx.on("session/event", (session, event) => {
-      if (!event || event.type !== "turn/end") return;
-      const text =
-        typeof event.data?.summary === "string"
-          ? event.data.summary
-          : typeof event.data?.text === "string"
-            ? event.data.text
-            : "";
-      if (!text.trim()) return;
-      const payload = JSON.stringify({
-        session_id: session?.id ?? "dsh-session",
-        last_assistant_message: text,
-      });
-      void runZhiCli(["hook", "Stop", "--harness", "dsh"], config, {
-        stdin: payload,
-        timeoutMs: 2500,
-      }).catch(() => {});
+      if (!event || !session) return;
+      if (event.type === "turn/start") {
+        turnBuffers.set(session, []);
+        return;
+      }
+      if (event.type === "user/message" && event.data?.source?.kind === "user") {
+        const text = extractMessageText(event.data);
+        if (text) {
+          const buf = turnBuffers.get(session) ?? [];
+          buf.push(`User: ${text}`);
+          turnBuffers.set(session, buf);
+        }
+        return;
+      }
+      if (event.type === "assistant/message") {
+        const text = extractMessageText(event.data?.message ?? event.data);
+        if (text) {
+          const buf = turnBuffers.get(session) ?? [];
+          buf.push(`Assistant: ${text}`);
+          turnBuffers.set(session, buf);
+        }
+        return;
+      }
+      if (event.type === "turn/end") {
+        const buf = turnBuffers.get(session) ?? [];
+        turnBuffers.set(session, []);
+        const summary =
+          buf.join("\n\n") ||
+          (typeof event.data?.summary === "string" ? event.data.summary : "") ||
+          (typeof event.data?.text === "string" ? event.data.text : "");
+        if (!summary.trim()) return;
+        const payload = JSON.stringify({
+          session_id: session.id ?? "dsh-session",
+          last_assistant_message: summary,
+        });
+        void runZhiCli(["hook", "Stop", "--harness", "dsh"], config, {
+          stdin: payload,
+          timeoutMs: 2500,
+        }).catch(() => {});
+      }
     });
   }
 }
