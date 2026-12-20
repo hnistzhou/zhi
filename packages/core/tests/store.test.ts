@@ -84,5 +84,15 @@ describe("ZhiStore", () => {
     const scope = resolveSpaceFromCwd(dir);
     expect(scope.startsWith("space:")).toBe(true);
     expect(scope.includes("/")).toBe(false);
+
+    // Non-git generic containers and $HOME fall back to personal instead of polluting wiki/spaces/
+    const { mkdir } = await import("node:fs/promises");
+    const genericWorkspace = path.join(dir, "workspace");
+    const genericDesktop = path.join(dir, "Desktop");
+    await mkdir(genericWorkspace, { recursive: true });
+    await mkdir(genericDesktop, { recursive: true });
+    expect(resolveSpaceFromCwd(genericWorkspace)).toBe("personal");
+    expect(resolveSpaceFromCwd(genericDesktop)).toBe("personal");
+    expect(resolveSpaceFromCwd(os.homedir())).toBe("personal");
   });
 });

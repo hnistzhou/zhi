@@ -344,6 +344,136 @@ describe("Loop Slice A: HostCliLlmRunner & anti-recursion guard", () => {
       index.close();
     }
   });
+
+  test("captureHookEvent preserves full long turns untruncated, filters tool/maintenance/shell noise, and keeps short preferences", async () => {
+    const { store, index } = await makeFixture();
+    try {
+      // 1. Long 12,000-char architecture turn must NOT be truncated at 2500 chars
+      const longTailMarker = "FINAL_ARCHITECTURE_DECISION_MARKER_2026";
+      const longTurn = `User: 设计 AI Agent 架构文章大纲\n\nAssistant: ${"架构背景分析。".repeat(1800)}\n${longTailMarker}`;
+      expect(longTurn.length).toBeGreaterThan(10_000);
+      const longRes = await captureHookEvent(store, {
+        harness: "dsh",
+        event: "Stop",
+        sessionId: "long-arch",
+        scope: "personal",
+        role: "assistant",
+        text: longTurn,
+      });
+      expect(longRes.captured).toBe(true);
+      const savedSnap = await store.storage.read(longRes.inboxPath!);
+      expect(savedSnap?.content).toContain(longTailMarker);
+
+      // 2. Filter tool events, /zhi-garden maintenance turns, and mechanical `git pull`
+      const toolRes = await captureHookEvent(store, {
+        harness: "codex",
+        event: "PostToolUse",
+        sessionId: "s-noise",
+        scope: "space:zhi",
+        role: "tool",
+        toolName: "bash",
+        text: "huge raw tool output",
+      });
+      expect(toolRes.captured).toBe(false);
+      expect(toolRes.skippedReason).toBe("tool_event");
+
+      const gardenRes = await captureHookEvent(store, {
+        harness: "dsh",
+        event: "Stop",
+        sessionId: "s-noise",
+        scope: "personal",
+        role: "assistant",
+        text: "User: 帮我运行 `/zhi-garden`，先看驾驶舱\n\nAssistant: 驾驶舱已刷新，冲突 0。",
+      });
+      expect(gardenRes.captured).toBe(false);
+      expect(gardenRes.skippedReason).toBe("maintenance_meta_turn");
+
+      const gitPullRes = await captureHookEvent(store, {
+        harness: "dsh",
+        event: "Stop",
+        sessionId: "s-noise",
+        scope: "space:t3code",
+        role: "assistant",
+        text: "User: git pull\n\nAssistant: Already up to date.",
+      });
+      expect(gitPullRes.captured).toBe(false);
+      expect(gitPullRes.skippedReason).toBe("low_signal_command");
+
+      // 3. Short high-signal user preference MUST be preserved
+      const shortPrefRes = await captureHookEvent(store, {
+        harness: "dsh",
+        event: "Stop",
+        sessionId: "s-pref",
+        scope: "personal",
+        role: "assistant",
+        text: "User: 以后直接给结论，不要恭维开场\n\nAssistant: 收到，后续直接给结论。",
+      });
+      expect(shortPrefRes.captured).toBe(true);
+    } finally {
+      index.close();
+    }
+  });
+
+  test("consolidate and prepareConsolidation batch >60K char buckets without dropping tail conclusions and inject existing spaces", async () => {
+    const { store, index } = await makeFixture();
+    try {
+      // Seed an existing topic space so buildConsolidationUserPrompt surfaces it
+      await store.storage.write(
+        "wiki/spaces/ai-engineering/_index.md",
+        "---\nid: 01MA7DF9FQTW8T2TKDZBMBDHX6\nuri: zhi://space/ai-engineering/index\nscope: space:ai-engineering\nkind: index\nstatus: active\npinned: true\nttl_days: null\nsupersedes: []\nsuperseded_by: null\nsources: []\nentities: []\ncreated_at: 2026-12-19T00:00:00Z\nupdated_at: 2026-12-19T00:00:00Z\nlast_ai_hash: null\n---\n\n# Space: ai-engineering\n",
+      );
+
+      // Two large 35,000-char sessions (> 60K combined -> must split into 2 batches)
+      const tail1 = "BATCH_ONE_TAIL_CONCLUSION";
+      const tail2 = "BATCH_TWO_TAIL_CONCLUSION";
+      await captureHookEvent(store, {
+        harness: "codex",
+        event: "Stop",
+        sessionId: "big-1",
+        scope: "personal",
+        role: "assistant",
+        text: `User: Session 1\n\nAssistant: ${"A".repeat(34_000)}\n${tail1}`,
+        timestamp: "2026-12-19T10:00:00.000Z",
+      });
+      await captureHookEvent(store, {
+        harness: "codex",
+        event: "Stop",
+        sessionId: "big-2",
+        scope: "personal",
+        role: "assistant",
+        text: `User: Session 2\n\nAssistant: ${"B".repeat(34_000)}\n${tail2}`,
+        timestamp: "2026-12-19T11:00:00.000Z",
+      });
+
+      // Verify prepareConsolidation takes 1 batch and reports remainingInboxCount = 1
+      const prepared = await prepareConsolidation(store, index, { harness: "codex" });
+      expect(prepared.inboxFiles.length).toBe(1);
+      expect(prepared.remainingInboxCount).toBe(1);
+      expect(prepared.userPrompt).toContain(tail1);
+      expect(prepared.userPrompt).toContain("space:ai-engineering");
+
+      // Verify unattended consolidate processes BOTH batches sequentially (2 LLM calls)
+      const seenPrompts: string[] = [];
+      const mockLlm: LlmClient = {
+        async completeJson<T>(_sys: string, userPrompt: string): Promise<T> {
+          seenPrompts.push(userPrompt);
+          return { daily_summary: "- Batch processed.", items: [] } as T;
+        },
+      };
+      const report = await consolidate(store, index, {
+        mode: "daily",
+        llm: mockLlm,
+        now: new Date("2026-12-19T23:00:00Z"),
+      });
+      expect(seenPrompts.length).toBe(2);
+      expect(seenPrompts[0]).toContain(tail1);
+      expect(seenPrompts[1]).toContain(tail2);
+      expect(report.processedInboxFiles).toBe(2);
+      expect((await store.storage.list("staging/inbox")).length).toBe(0);
+    } finally {
+      index.close();
+    }
+  });
 });
 
 describe("Loop Slice B: Two-stage preference auto-promotion & first-turn pre-recall", () => {

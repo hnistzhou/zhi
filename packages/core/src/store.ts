@@ -90,9 +90,30 @@ function slugifySegment(input: string): string {
   return slug || "default";
 }
 
+const GENERIC_CONTAINER_DIRS = new Set([
+  "desktop",
+  "documents",
+  "downloads",
+  "workspace",
+  "workspaces",
+  "projects",
+  "project",
+  "repos",
+  "code",
+  "dev",
+  "src",
+  "home",
+  "users",
+  "tmp",
+  "temp",
+]);
+
 /**
  * Derive a machine-independent space scope from a working directory.
- * Prefers git remote repository name (owner/repo -> repo slug), falling back to directory basename.
+ * 1. Git repository with origin remote -> `space:<repo-slug>`
+ * 2. Local git repository without origin -> `space:<toplevel-dir-slug>`
+ * 3. Non-git generic container / home / root directory -> `personal`
+ * 4. Standalone non-git project directory -> `space:<basename-slug>`
  */
 export function resolveSpaceFromCwd(cwd: string): ScopeRef {
   try {
@@ -109,10 +130,42 @@ export function resolveSpaceFromCwd(cwd: string): ScopeRef {
       }
     }
   } catch {
-    // Not a git repo or no origin remote; fall back to basename
+    // Not a git repo or no origin remote
   }
 
-  const base = path.basename(path.resolve(cwd));
+  try {
+    const topLevel = execFileSync(
+      "git",
+      ["-C", cwd, "rev-parse", "--show-toplevel"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    if (topLevel) {
+      const repoName = path.basename(topLevel);
+      if (repoName) {
+        return `space:${slugifySegment(repoName)}`;
+      }
+    }
+  } catch {
+    // Not inside a git working tree
+  }
+
+  const resolved = path.resolve(cwd);
+  const homeDir = path.resolve(os.homedir());
+  const tmpDir = path.resolve(os.tmpdir());
+  if (
+    resolved === path.parse(resolved).root ||
+    resolved === homeDir ||
+    resolved === tmpDir ||
+    resolved === "/tmp" ||
+    resolved === "/private/tmp"
+  ) {
+    return "personal";
+  }
+
+  const base = path.basename(resolved);
+  if (!base || GENERIC_CONTAINER_DIRS.has(base.toLowerCase())) {
+    return "personal";
+  }
   return `space:${slugifySegment(base)}`;
 }
 

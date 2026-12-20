@@ -265,4 +265,92 @@ describe("Cross-Harness Conformance (Antigravity + Codex + DeepSeek Harness)", (
     );
     expect(failOpen.exitCode).toBe(0);
   });
+
+  test("DSH adapter strips reasoning blocks, keeps final visible assistant reply only, and skips maintenance turns without dropping the next turn", async () => {
+    const home = await makeTempHome();
+    const store = ZhiStore.openLocal(home);
+    await store.init();
+
+    const dshMod = await import(path.join(REPO_ROOT, "adapters/dsh/src/index.mjs"));
+    const registeredTools = new Map<string, { execute: (args: Record<string, unknown>) => Promise<string> }>();
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+
+    dshMod.apply(
+      {
+        tools: {
+          register: (tool: { name: string; execute: (args: Record<string, unknown>) => Promise<string> }) => {
+            registeredTools.set(tool.name, tool);
+          },
+        },
+        on: (event: string, fn: (...args: unknown[]) => unknown) => {
+          handlers.set(event, fn);
+        },
+      },
+      { home, repoRoot: REPO_ROOT },
+    );
+
+    const onSessionEvent = handlers.get("session/event") as (session: Record<string, unknown>, event: Record<string, unknown>) => void;
+    const { mkdir } = await import("node:fs/promises");
+    const workspaceDir = path.join(home, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    const session = { id: "dsh-clean-capture", header: { cwd: workspaceDir } };
+
+    // Turn 1: maintenance turn invoking zhi_status(action="dashboard") -> must be skipped
+    onSessionEvent(session, { type: "turn/start" });
+    onSessionEvent(session, {
+      type: "user/message",
+      data: { source: { kind: "user" }, content: [{ type: "text", text: "帮我运行 `/zhi-garden`" }] },
+    });
+    await registeredTools.get("zhi_status")!.execute({ action: "dashboard" });
+    onSessionEvent(session, {
+      type: "assistant/message",
+      data: { content: [{ type: "reasoning", text: "Secret chain of thought" }, { type: "text", text: "驾驶舱已刷新" }] },
+    });
+    onSessionEvent(session, { type: "turn/end" });
+
+    // Turn 2: real architecture discussion with reasoning + intermediate narration + final answer
+    onSessionEvent(session, { type: "turn/start" });
+    onSessionEvent(session, {
+      type: "user/message",
+      data: { source: { kind: "user" }, content: [{ type: "text", text: "设计 AI Agent 架构文章大纲" }] },
+    });
+    onSessionEvent(session, {
+      type: "assistant/message",
+      data: {
+        content: [
+          { type: "reasoning", text: "INTERNAL_REASONING_MUST_NOT_LEAK" },
+          { type: "text", text: "INTERMEDIATE_TOOL_NARRATION_MUST_BE_REPLACED" },
+        ],
+      },
+    });
+    onSessionEvent(session, {
+      type: "assistant/message",
+      data: {
+        content: [
+          { type: "reasoning", text: "SECOND_REASONING_MUST_NOT_LEAK" },
+          { type: "text", text: "最终文章大纲：一、Harness 控制面；二、上下文工程与冷热分层。" },
+        ],
+      },
+    });
+    onSessionEvent(session, { type: "turn/end" });
+
+    // Wait briefly for fire-and-forget hook subprocess to flush inbox
+    const inboxFile = "staging/inbox/dsh-dsh-clean-capture.jsonl";
+    for (let i = 0; i < 40; i++) {
+      if (await store.storage.exists(inboxFile)) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const snap = await store.storage.read(inboxFile);
+    expect(snap).not.toBeNull();
+    const lines = snap!.content.trim().split("\n").map((l) => JSON.parse(l) as { text: string; scope: string });
+    expect(lines.length).toBe(1);
+    expect(lines[0]!.scope).toBe("personal");
+    expect(lines[0]!.text).toContain("设计 AI Agent 架构文章大纲");
+    expect(lines[0]!.text).toContain("最终文章大纲：一、Harness 控制面");
+    expect(lines[0]!.text).not.toContain("INTERNAL_REASONING_MUST_NOT_LEAK");
+    expect(lines[0]!.text).not.toContain("SECOND_REASONING_MUST_NOT_LEAK");
+    expect(lines[0]!.text).not.toContain("INTERMEDIATE_TOOL_NARRATION_MUST_BE_REPLACED");
+    expect(lines[0]!.text).not.toContain("驾驶舱已刷新");
+  });
 });

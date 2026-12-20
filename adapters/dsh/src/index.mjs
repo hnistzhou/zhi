@@ -190,7 +190,7 @@ export function runZhiCli(args, config = {}, options = {}) {
       bin,
       fullArgs,
       {
-        cwd: options.cwd || process.cwd(),
+        cwd: options.cwd && existsSync(options.cwd) ? options.cwd : process.cwd(),
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
         env: { ...process.env, ...(options.env ?? {}) },
@@ -224,7 +224,11 @@ function extractMessageText(message) {
   if (typeof message.content === "string") return message.content.trim();
   if (Array.isArray(message.content)) {
     return message.content
-      .map((part) => (typeof part?.text === "string" ? part.text : ""))
+      .map((part) =>
+        part && part.type === "text" && typeof part.text === "string"
+          ? part.text
+          : "",
+      )
       .filter(Boolean)
       .join("\n")
       .trim();
@@ -355,7 +359,17 @@ export function apply(ctx, config = {}) {
     }),
   );
 
-  let lastConsolidationAt = 0;
+  let turnHadMaintenanceCall = false;
+  const MAINTENANCE_STATUS_ACTIONS = new Set([
+    "status",
+    "doctor",
+    "audit",
+    "dashboard",
+    "pause",
+    "resume",
+    "consolidate_prepare",
+    "consolidate_apply",
+  ]);
 
   ctx.tools.register(
     wrapTool({
@@ -380,11 +394,13 @@ export function apply(ctx, config = {}) {
       },
       output: textOutput,
       async execute({ action = "status", reason, harness = "dsh", payload_json }) {
+        if (MAINTENANCE_STATUS_ACTIONS.has(action)) {
+          turnHadMaintenanceCall = true;
+        }
         if (action === "dashboard") {
           return runZhiCli(["dashboard", "--json"], config, { timeoutMs: 15000 });
         }
         if (action === "consolidate_prepare") {
-          lastConsolidationAt = Date.now();
           return runZhiCli(
             ["consolidate", "--prepare", "--harness", harness, "--json"],
             config,
@@ -392,7 +408,6 @@ export function apply(ctx, config = {}) {
           );
         }
         if (action === "consolidate_apply") {
-          lastConsolidationAt = Date.now();
           if (!payload_json) {
             throw new Error("payload_json is required for action=consolidate_apply");
           }
@@ -472,41 +487,59 @@ export function apply(ctx, config = {}) {
   }
 
   if (autoCapture && typeof ctx.on === "function") {
-    const turnBuffers = new WeakMap();
+    const turnStates = new WeakMap();
+    const getOrCreateTurn = (session) => {
+      let st = turnStates.get(session);
+      if (!st) {
+        st = { userParts: [], lastAssistantText: "" };
+        turnStates.set(session, st);
+      }
+      return st;
+    };
+
     ctx.on("session/event", (session, event) => {
       if (process.env.ZHI_CAPTURE_DISABLED === "1") return;
       if (!event || !session) return;
       if (event.type === "turn/start") {
-        turnBuffers.set(session, []);
+        turnHadMaintenanceCall = false;
+        turnStates.set(session, { userParts: [], lastAssistantText: "" });
         return;
       }
       if (event.type === "user/message" && event.data?.source?.kind === "user") {
         const text = extractMessageText(event.data);
         if (text) {
-          const buf = turnBuffers.get(session) ?? [];
-          buf.push(`User: ${text}`);
-          turnBuffers.set(session, buf);
+          getOrCreateTurn(session).userParts.push(text);
         }
         return;
       }
       if (event.type === "assistant/message") {
         const text = extractMessageText(event.data?.message ?? event.data);
         if (text) {
-          const buf = turnBuffers.get(session) ?? [];
-          buf.push(`Assistant: ${text}`);
-          turnBuffers.set(session, buf);
+          // Keep only the latest visible assistant text in this turn, discarding intermediate
+          // tool-call narration while preserving the complete final answer.
+          getOrCreateTurn(session).lastAssistantText = text;
         }
         return;
       }
       if (event.type === "turn/end") {
-        const buf = turnBuffers.get(session) ?? [];
-        turnBuffers.set(session, []);
-        if (Date.now() - lastConsolidationAt < 120_000) return;
-        const summary =
-          buf.join("\n\n") ||
-          (typeof event.data?.summary === "string" ? event.data.summary : "") ||
-          (typeof event.data?.text === "string" ? event.data.text : "");
+        const state = turnStates.get(session) ?? { userParts: [], lastAssistantText: "" };
+        turnStates.set(session, { userParts: [], lastAssistantText: "" });
+        const wasMaintenance = turnHadMaintenanceCall;
+        turnHadMaintenanceCall = false;
+        if (wasMaintenance) return;
+
+        const userText = state.userParts.join("\n\n").trim();
+        const assistantText =
+          state.lastAssistantText.trim() ||
+          (typeof event.data?.summary === "string" ? event.data.summary.trim() : "") ||
+          (typeof event.data?.text === "string" ? event.data.text.trim() : "");
+
+        const parts = [];
+        if (userText) parts.push(`User: ${userText}`);
+        if (assistantText) parts.push(`Assistant: ${assistantText}`);
+        const summary = parts.join("\n\n");
         if (!summary.trim()) return;
+
         const sessionCwd = session?.header?.cwd || undefined;
         const payload = JSON.stringify({
           session_id: session.id ?? "dsh-session",
@@ -518,7 +551,7 @@ export function apply(ctx, config = {}) {
         void runZhiCli(hookArgs, config, {
           cwd: sessionCwd,
           stdin: payload,
-          timeoutMs: 2500,
+          timeoutMs: 4000,
         }).catch(() => {});
       }
     });

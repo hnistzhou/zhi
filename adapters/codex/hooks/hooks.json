@@ -24,18 +24,6 @@
         ]
       }
     ],
-    "PostToolUse": [
-      {
-        "matcher": ".*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"${PLUGIN_ROOT}/hooks/run-hook.sh\" PostToolUse",
-            "timeout": 2
-          }
-        ]
-      }
-    ],
     "Stop": [
       {
         "hooks": [

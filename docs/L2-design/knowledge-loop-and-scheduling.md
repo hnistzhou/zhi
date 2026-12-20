@@ -51,9 +51,15 @@
 
 ## 4. 防递归自污染与程序硬门禁
 
-### 4.1 双重防递归护栏
+### 4.1 捕获质量与防递归护栏
 1. **环境变量护栏**：`HostCliLlmRunner` 与 `zhi_status` 启动任何子进程时强制注入 `ZHI_CAPTURE_DISABLED=1`；所有 Hook 脚本与 `captureHookEvent` 入口首行命中即 0ms 跳过。
-2. **元回合过滤**：`captureHookEvent` 与 DSH 适配器跳过包含 `consolidate_prepare` / `consolidate_apply` 的沉淀元回合，防止“沉淀对话本身”再次被录进 `inbox` 触发循环提醒。
+2. **只录人机可见正文**：
+   - DSH 仅提取 `part.type === "text"`（丢弃 `reasoning` 思维链），每回合只保留用户输入与最后一条非空 `Assistant` 最终回复；
+   - Codex / Antigravity 仅挂会话终结类 Hook（`Stop` / `PreCompact` / `SessionEnd`），不捕获 `PostToolUse` 原始工具输出，`captureHookEvent` 默认跳过 `role === "tool"`。
+3. **元操作与纯命令噪音过滤**：跳过 `/zhi-garden`、`/zhi-consolidate`、`/zhi-status`、`zhi_status` 维护回合及纯机械单行命令（如 `git pull`、`ls`），同时绝不按短字数一刀切误杀单句偏好。
+4. **存盘零常规截断 + 提取大窗口分批**：
+   - `staging/inbox/` 与 `raw/` 完整保留常规长对话正文（仅设 200,000 字符极端防爆熔断，超限时头尾保留）；
+   - 巩固提取层单会话上限 40,000 字符（超限时头尾保留），按 60,000 字符/批自动分批送审；非 Git 通用容器目录（`$HOME`、`Desktop`、`workspace` 等）归为 `personal`，并在提取 Prompt 中注入已有空间清单辅助准确归类。
 
 ### 4.2 确定性程序门禁（不盲信模型输出）
 1. **强溯源校验**：每条输出必须携带本次输入中真实存在的 `raw:<id>`，伪造或缺失直接丢弃（宪法第 6 条）。

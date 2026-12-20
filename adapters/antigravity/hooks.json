@@ -7,18 +7,6 @@
         "timeout": 3
       }
     ],
-    "PostToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash ./hooks/run-hook.sh PostToolUse",
-            "timeout": 2
-          }
-        ]
-      }
-    ],
     "Stop": [
       {
         "type": "command",

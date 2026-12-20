@@ -17,10 +17,87 @@ export interface HookCaptureResult {
   skippedReason?: string | undefined;
 }
 
-const MAX_EVENT_CHARS = 2500;
+/**
+ * Extreme safety fuse only (200K chars ≈ ~300–600KB) to protect JSONL/IPC against
+ * accidental megabyte log pastes. Normal long conversations (1K–50K+ chars) are
+ * stored completely untruncated so raw provenance never loses conclusions.
+ */
+const MAX_SAFETY_EVENT_CHARS = 200_000;
+const SAFETY_HEAD_CHARS = 40_000;
+const SAFETY_TAIL_CHARS = 159_000;
+
+const MAINTENANCE_SLASH_RE =
+  /^(?:User:\s*)?`?\/zhi-(?:garden|consolidate|status|doctor|pause|resume)\b/i;
+
+const TRIVIAL_SHELL_CMD_RE =
+  /^(?:git\s+(?:pull|push|status|fetch|diff|log|branch|checkout|switch|stash)(?:\s+\S+)*|ls(?:\s+[-\w./]+)*|pwd|clear|cd(?:\s+\S+)?)$/i;
+
+const PHATIC_FILLER_RE =
+  /^(?:ok|okay|yes|no|y|n|thanks?|thx|好的|好|行|嗯|收到|继续|谢谢|可以)[.!。！？\s]*$/i;
 
 function sanitizeSegment(input: string): string {
   return input.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "default";
+}
+
+function splitTurnParts(text: string): { userPart: string; assistantPart: string } {
+  const userMatch = /^User:\s*([\s\S]*?)(?:\n\nAssistant:\s*([\s\S]*))?$/.exec(text);
+  if (userMatch) {
+    return {
+      userPart: (userMatch[1] ?? "").trim(),
+      assistantPart: (userMatch[2] ?? "").trim(),
+    };
+  }
+  return { userPart: text.trim(), assistantPart: "" };
+}
+
+function classifySkippedTurn(trimmed: string, role?: string): string | null {
+  if (role === "tool") {
+    return "tool_event";
+  }
+
+  // Never re-capture zhi's own maintenance / consolidation / dashboard meta-turns
+  if (
+    (trimmed.includes("consolidate_prepare") &&
+      trimmed.includes("consolidate_apply")) ||
+    trimmed.includes("# Zhi Knowledge Dashboard")
+  ) {
+    return "maintenance_meta_turn";
+  }
+
+  const { userPart, assistantPart } = splitTurnParts(trimmed);
+  const firstUserLine = userPart.split("\n")[0]?.trim() ?? "";
+
+  if (
+    MAINTENANCE_SLASH_RE.test(firstUserLine) ||
+    /(?:运行|执行|跑|查看)\s*`?\/zhi-(?:garden|consolidate|status)\b/i.test(firstUserLine)
+  ) {
+    return "maintenance_meta_turn";
+  }
+
+  // Skip pure mechanical shell commands (e.g. "git pull") with no knowledge signal,
+  // while preserving short high-signal user preferences/decisions.
+  if (userPart && !userPart.includes("\n") && TRIVIAL_SHELL_CMD_RE.test(userPart)) {
+    return "low_signal_command";
+  }
+
+  // Skip pure phatic filler only when there is no substantial assistant answer attached
+  if (
+    userPart &&
+    !userPart.includes("\n") &&
+    PHATIC_FILLER_RE.test(userPart) &&
+    assistantPart.length < 300
+  ) {
+    return "low_signal_filler";
+  }
+
+  return null;
+}
+
+function applySafetyCap(text: string): string {
+  if (text.length <= MAX_SAFETY_EVENT_CHARS) {
+    return text;
+  }
+  return `${text.slice(0, SAFETY_HEAD_CHARS)}\n\n…[middle truncated for safety]…\n\n${text.slice(-SAFETY_TAIL_CHARS)}`;
 }
 
 /**
@@ -58,18 +135,12 @@ export async function captureHookEvent(
       return { captured: false, skippedReason: "empty" };
     }
 
-    // Do not re-capture in-host consolidation meta-turns back into staging/inbox/
-    if (
-      trimmed.includes("consolidate_prepare") &&
-      trimmed.includes("consolidate_apply")
-    ) {
-      return { captured: false, skippedReason: "consolidation_meta_turn" };
+    const skipReason = classifySkippedTurn(trimmed, event.role);
+    if (skipReason) {
+      return { captured: false, skippedReason: skipReason };
     }
 
-    const truncated =
-      trimmed.length > MAX_EVENT_CHARS
-        ? `${trimmed.slice(0, MAX_EVENT_CHARS)}…[truncated]`
-        : trimmed;
+    const storedText = applySafetyCap(trimmed);
 
     const harness = sanitizeSegment(event.harness);
     const session = sanitizeSegment(event.sessionId);
@@ -83,7 +154,7 @@ export async function captureHookEvent(
       scope: event.scope,
       role: event.role ?? "system",
       toolName: event.toolName ?? null,
-      text: truncated,
+      text: storedText,
       timestamp: event.timestamp ?? new Date().toISOString(),
     };
 

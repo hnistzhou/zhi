@@ -732,6 +732,7 @@ export interface PendingInboxSummary {
 export interface PreparedConsolidationBundle {
   harness: string;
   inboxFiles: string[];
+  remainingInboxCount?: number | undefined;
   rawIds: string[];
   rawToSessionKey: Record<string, string>;
   existingCandidatesCount: number;
@@ -880,6 +881,58 @@ interface BucketMaterialized {
   rawSummariesForPrompt: string[];
 }
 
+const MAX_SESSION_PROMPT_CHARS = 40_000;
+const MAX_INGEST_PROMPT_CHARS = 20_000;
+const MAX_BATCH_PROMPT_CHARS = 60_000;
+
+function clipHeadTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const head = Math.floor(maxChars * 0.3);
+  const tail = maxChars - head - 40;
+  return `${text.slice(0, head)}\n\n…[middle truncated for prompt budget]…\n\n${text.slice(-Math.max(tail, 1000))}`;
+}
+
+function estimateInboxPromptChars(parsed: ParsedInboxFile): number {
+  let total = 0;
+  if (parsed.ingestedRaws.length > 0) {
+    total += parsed.ingestedRaws.length * 4000;
+  }
+  const visibleEvents = parsed.hookEvents.filter((e) => e.role !== "tool");
+  if (visibleEvents.length > 0) {
+    const rawLen = visibleEvents.reduce((sum, e) => sum + (e.text?.length ?? 0) + 40, 0);
+    total += Math.min(rawLen, MAX_SESSION_PROMPT_CHARS);
+  }
+  return Math.max(total, 1);
+}
+
+function splitIntoPromptBatches(
+  files: ParsedInboxFile[],
+  maxBatchChars: number = MAX_BATCH_PROMPT_CHARS,
+): ParsedInboxFile[][] {
+  const sorted = [...files].sort(
+    (a, b) => (a.oldestTimestampMs ?? 0) - (b.oldestTimestampMs ?? 0),
+  );
+  const batches: ParsedInboxFile[][] = [];
+  let current: ParsedInboxFile[] = [];
+  let currentChars = 0;
+
+  for (const file of sorted) {
+    const size = estimateInboxPromptChars(file);
+    if (current.length > 0 && currentChars + size > maxBatchChars) {
+      batches.push(current);
+      current = [file];
+      currentChars = size;
+    } else {
+      current.push(file);
+      currentChars += size;
+    }
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
 async function materializeInboxBucket(
   store: ZhiStore,
   index: ZhiIndex | null,
@@ -902,16 +955,17 @@ async function materializeInboxBucket(
       rawToSessionKey.set(rawKey, `ingest:${ing.rawId}`);
       archivedRawIds.push(ing.rawId);
       rawSummariesForPrompt.push(
-        `[${rawKey}] scope=${ing.scope} title=${ing.title}\n${rawSnap?.content.slice(0, 4000) ?? ""}`,
+        `[${rawKey}] scope=${ing.scope} title=${ing.title}\n${clipHeadTail(rawSnap?.content ?? "", MAX_INGEST_PROMPT_CHARS)}`,
       );
     }
 
-    if (parsed.hookEvents.length > 0) {
-      const scope = parsed.hookEvents[0]!.scope;
-      const harness = parsed.hookEvents[0]!.harness ?? parsed.harness;
+    const visibleHookEvents = parsed.hookEvents.filter((e) => e.role !== "tool");
+    if (visibleHookEvents.length > 0) {
+      const scope = visibleHookEvents[0]!.scope;
+      const harness = visibleHookEvents[0]!.harness ?? parsed.harness;
       const sessionId =
-        parsed.hookEvents[0]!.sessionId ?? path.basename(parsed.path);
-      const transcript = parsed.hookEvents
+        visibleHookEvents[0]!.sessionId ?? path.basename(parsed.path);
+      const transcript = visibleHookEvents
         .map((e) => `[${e.role ?? "event"} @ ${e.timestamp ?? ""}] ${e.text ?? ""}`)
         .join("\n\n");
       const archived = await ingestSource(
@@ -936,7 +990,7 @@ async function materializeInboxBucket(
       rawToSessionKey.set(rawKey, `${harness}:${sessionId}`);
       archivedRawIds.push(archived.rawId);
       rawSummariesForPrompt.push(
-        `[${rawKey}] scope=${scope}\n${transcript.slice(0, 6000)}`,
+        `[${rawKey}] scope=${scope}\n${clipHeadTail(transcript, MAX_SESSION_PROMPT_CHARS)}`,
       );
     }
   }
@@ -1028,18 +1082,30 @@ async function buildConsolidationUserPrompt(
   store: ZhiStore,
   rawSummariesForPrompt: string[],
 ): Promise<{ userPrompt: string; existingCandidatesCount: number }> {
-  const [config, existingCandidates, wikiCatalog] = await Promise.all([
+  const [config, existingCandidates, wikiCatalog, wikiEntries] = await Promise.all([
     store.getConfig(),
     loadProfileCandidates(store),
     listActiveWikiCatalog(store),
+    store.storage.list("wiki/spaces"),
   ]);
 
+  const knownSpaces = new Set<string>();
+  for (const s of config.spaces ?? []) {
+    const clean = s.startsWith("space:") ? s : `space:${s}`;
+    if (isValidScope(clean)) knownSpaces.add(clean);
+  }
+  for (const entry of wikiEntries) {
+    const match = /^wiki\/spaces\/([^/]+)\//.exec(entry.path);
+    if (match?.[1]) {
+      const clean = `space:${match[1]}`;
+      if (isValidScope(clean)) knownSpaces.add(clean);
+    }
+  }
+
   const blocks: string[] = [];
-  if (config.spaces && config.spaces.length > 0) {
+  if (knownSpaces.size > 0) {
     blocks.push(
-      `Configured topic spaces (use space:<slug> when relevant): ${config.spaces
-        .map((s) => (s.startsWith("space:") ? s : `space:${s}`))
-        .join(", ")}`,
+      `Existing topic/project spaces (when a scope=personal session discusses one of these topics, assign the matching space:<slug> instead of inventing generic workspace/desktop spaces): ${Array.from(knownSpaces).sort().join(", ")}`,
     );
   }
   if (existingCandidates.length > 0) {
@@ -1380,6 +1446,7 @@ export async function prepareConsolidation(
     return {
       harness: targetHarness,
       inboxFiles: [],
+      remainingInboxCount: 0,
       rawIds: [],
       rawToSessionKey: {},
       existingCandidatesCount: 0,
@@ -1390,7 +1457,11 @@ export async function prepareConsolidation(
     };
   }
 
-  const materialized = await materializeInboxBucket(store, index, matched, {
+  const batches = splitIntoPromptBatches(matched);
+  const currentBatch = batches[0]!;
+  const remainingInboxCount = matched.length - currentBatch.length;
+
+  const materialized = await materializeInboxBucket(store, index, currentBatch, {
     embedder: options.embedder,
     now,
   });
@@ -1405,6 +1476,7 @@ export async function prepareConsolidation(
   const bundle: PreparedConsolidationBundle = {
     harness: targetHarness,
     inboxFiles: materialized.inboxPaths,
+    remainingInboxCount,
     rawIds: materialized.archivedRawIds,
     rawToSessionKey: rawToSessionObj,
     existingCandidatesCount,
@@ -1667,51 +1739,72 @@ export async function consolidate(
         continue;
       }
 
-      const materialized = await materializeInboxBucket(store, index, bucketFiles, {
-        embedder: options?.embedder,
-        now,
-      });
-
-      if (resolution.mode === "llm" && materialized.rawSummariesForPrompt.length > 0) {
+      if (resolution.mode === "llm") {
+        const batches = splitIntoPromptBatches(bucketFiles);
+        let bucketSucceededAny = false;
         try {
-          const { userPrompt } = await buildConsolidationUserPrompt(
-            store,
-            materialized.rawSummariesForPrompt,
-          );
-          const payload =
-            await resolution.client.completeJson<ConsolidationExtractionPayload>(
-              CONSOLIDATE_SYSTEM_PROMPT,
-              userPrompt,
+          for (const batch of batches) {
+            const materialized = await materializeInboxBucket(store, index, batch, {
+              embedder: options?.embedder,
+              now,
+            });
+            if (materialized.rawSummariesForPrompt.length === 0) {
+              for (const filePath of materialized.inboxPaths) {
+                await store.storage.delete(filePath);
+              }
+              processedInboxFiles += batch.length;
+              bucketSucceededAny = true;
+              continue;
+            }
+            const { userPrompt } = await buildConsolidationUserPrompt(
+              store,
+              materialized.rawSummariesForPrompt,
             );
-          const applied = await applyExtractedPayload(store, index, payload, {
-            validRawSet: materialized.validRawSet,
-            rawToSessionKey: materialized.rawToSessionKey,
-            promoteCount: config.loop.preference_auto_promote_count,
-            embedder: options?.embedder,
-            now,
-          });
+            const payload =
+              await resolution.client.completeJson<ConsolidationExtractionPayload>(
+                CONSOLIDATE_SYSTEM_PROMPT,
+                userPrompt,
+              );
+            const applied = await applyExtractedPayload(store, index, payload, {
+              validRawSet: materialized.validRawSet,
+              rawToSessionKey: materialized.rawToSessionKey,
+              promoteCount: config.loop.preference_auto_promote_count,
+              embedder: options?.embedder,
+              now,
+            });
 
-          archivedRawIds.push(...materialized.archivedRawIds);
-          writtenPaths.push(...applied.writtenPaths);
-          conflictPaths.push(...applied.conflictPaths);
-          autoPromotedPreferences.push(...applied.autoPromotedPreferences);
-          candidateRecorded += applied.candidateRecorded;
-          rejectedUnprovenanced += applied.rejectedUnprovenanced;
-          processedInboxFiles += bucketFiles.length;
-          processedHarnesses.push(bucketHarness);
+            archivedRawIds.push(...materialized.archivedRawIds);
+            writtenPaths.push(...applied.writtenPaths);
+            conflictPaths.push(...applied.conflictPaths);
+            autoPromotedPreferences.push(...applied.autoPromotedPreferences);
+            candidateRecorded += applied.candidateRecorded;
+            rejectedUnprovenanced += applied.rejectedUnprovenanced;
+            processedInboxFiles += batch.length;
+            bucketSucceededAny = true;
 
-          // Delete ONLY this bucket's inbox files after successful extraction
-          for (const filePath of materialized.inboxPaths) {
-            await store.storage.delete(filePath);
+            // Delete ONLY this batch's inbox files after successful extraction
+            for (const filePath of materialized.inboxPaths) {
+              await store.storage.delete(filePath);
+            }
+          }
+          if (bucketSucceededAny) {
+            processedHarnesses.push(bucketHarness);
           }
         } catch (err) {
-          // Isolate failure to this harness bucket: preserve its inbox files for retry
+          // Isolate failure to this harness bucket: preserve remaining batches' inbox files for retry
+          if (bucketSucceededAny) {
+            processedHarnesses.push(bucketHarness);
+          }
           failedHarnesses[bucketHarness] = (err as Error).message;
         }
         continue;
       }
 
       // No LLM mode: archive raw transcripts/vectors and clear non-ingest hook files
+      const materialized = await materializeInboxBucket(store, index, bucketFiles, {
+        embedder: options?.embedder,
+        now,
+      });
       archivedRawIds.push(...materialized.archivedRawIds);
       processedInboxFiles += bucketFiles.length;
       processedHarnesses.push(bucketHarness);
