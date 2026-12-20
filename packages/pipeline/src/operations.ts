@@ -2099,12 +2099,94 @@ export async function generateDashboard(
   const coldRetireDays = config.loop.cold_retire_days;
   const telemetryMap = index ? index.getAllTelemetry() : new Map();
 
-  const [conflicts, pendingByHarness, lint, wikiFiles] = await Promise.all([
-    store.storage.list("staging/conflicts"),
-    countPendingInboxByHarness(store),
-    lintStore(store, now, index),
-    store.storage.list("wiki"),
-  ]);
+  const [conflicts, inboxEntries, candidates, lint, wikiFiles, taskFiles] =
+    await Promise.all([
+      store.storage.list("staging/conflicts"),
+      store.storage.list("staging/inbox"),
+      loadProfileCandidates(store),
+      lintStore(store, now, index),
+      store.storage.list("wiki"),
+      store.storage.list("working/tasks"),
+    ]);
+
+  const pendingInboxItems: Array<{
+    path: string;
+    harness: string;
+    scope: string;
+    turns: number;
+    date: string;
+    preview: string;
+  }> = [];
+
+  for (const entry of inboxEntries) {
+    if (!entry.path.endsWith(".jsonl")) continue;
+    const parsed = await parseInboxFile(store, entry.path);
+    if (!parsed) continue;
+    const dateStr =
+      parsed.oldestTimestampMs !== null
+        ? new Date(parsed.oldestTimestampMs).toISOString().slice(0, 10)
+        : nowIso.slice(0, 10);
+    if (parsed.ingestedRaws.length > 0) {
+      const titles = parsed.ingestedRaws
+        .map((r) => r.title || r.rawId)
+        .join(" / ");
+      pendingInboxItems.push({
+        path: entry.path,
+        harness: parsed.harness,
+        scope: parsed.ingestedRaws[0]!.scope,
+        turns: parsed.ingestedRaws.length,
+        date: dateStr,
+        preview: titles.slice(0, 100),
+      });
+    } else if (parsed.hookEvents.length > 0) {
+      const visible = parsed.hookEvents.filter((e) => e.role !== "tool");
+      const firstText = (visible[0]?.text ?? parsed.hookEvents[0]?.text ?? "")
+        .replace(/^User:\s*/i, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      const snippet =
+        firstText.length > 90 ? `${firstText.slice(0, 90)}…` : firstText || "(empty)";
+      pendingInboxItems.push({
+        path: entry.path,
+        harness: parsed.harness,
+        scope: parsed.hookEvents[0]!.scope,
+        turns: visible.length || parsed.hookEvents.length,
+        date: dateStr,
+        preview: snippet,
+      });
+    }
+  }
+  pendingInboxItems.sort((a, b) => a.date.localeCompare(b.date) || a.harness.localeCompare(b.harness));
+
+  const recentTasks: Array<{ path: string; title: string; scope: string; updatedAt: string }> = [];
+  for (const tf of taskFiles) {
+    if (!tf.path.endsWith(".md")) continue;
+    const snap = await store.storage.read(tf.path);
+    if (!snap) continue;
+    try {
+      const doc = parseMarkdownDocument(snap.content);
+      if (doc.frontmatter.status !== "active") continue;
+      const updatedTs = Date.parse(doc.frontmatter.updated_at);
+      if (!Number.isNaN(updatedTs) && nowMs - updatedTs <= 14 * 86_400_000) {
+        const title =
+          doc.body
+            .split("\n")
+            .find((l) => l.trim().startsWith("# "))
+            ?.trim()
+            .slice(2)
+            .trim() ?? path.basename(tf.path, ".md");
+        recentTasks.push({
+          path: tf.path,
+          title,
+          scope: doc.frontmatter.scope,
+          updatedAt: doc.frontmatter.updated_at,
+        });
+      }
+    } catch {
+      // Skip invalid task files
+    }
+  }
+  recentTasks.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
   const duplicates = index
     ? index.findDuplicateCandidates({ minSimilarity: 0.88, limit: 15 })
@@ -2216,13 +2298,26 @@ export async function generateDashboard(
     }
   }
 
-  const pendingEntries = Object.entries(pendingByHarness);
-  if (pendingEntries.length === 0) {
+  if (pendingInboxItems.length === 0) {
     lines.push("- **待沉淀队列**：0");
   } else {
-    lines.push(
-      `- **待沉淀队列**：${pendingEntries.map(([h, s]) => `${h} (${s.count})`).join("、")}`,
-    );
+    lines.push(`- **待沉淀队列（${pendingInboxItems.length}）**：`);
+    for (const item of pendingInboxItems.slice(0, 15)) {
+      lines.push(
+        `  - [${item.harness}] (${item.scope}, ${item.turns} 条, ${item.date}): ${item.preview}`,
+      );
+    }
+  }
+
+  if (candidates.length === 0) {
+    lines.push("- **待晋升偏好候选**：0");
+  } else {
+    lines.push(`- **待晋升偏好候选（${candidates.length}）**：`);
+    for (const c of candidates.slice(0, 10)) {
+      lines.push(
+        `  - [${c.kind}] ${c.title} (已观察 ${c.evidence_count} 次): ${c.statement.slice(0, 90)}`,
+      );
+    }
   }
 
   if (duplicates.length === 0) {
@@ -2243,7 +2338,16 @@ export async function generateDashboard(
     }
   }
 
-  lines.push("", "## 2. 最近 7 天新增与更新", "");
+  lines.push("", "## 2. 最近 14 天日常任务记录（可按需升格进 Wiki）", "");
+  if (recentTasks.length === 0) {
+    lines.push("- 暂无");
+  } else {
+    for (const t of recentTasks.slice(0, 10)) {
+      lines.push(`- [task] \`${t.path}\` — ${t.title} (${t.scope}, ${t.updatedAt.slice(0, 10)})`);
+    }
+  }
+
+  lines.push("", "## 3. 最近 7 天 Wiki 新增与更新", "");
   if (recentDocs.length === 0) {
     lines.push("- 暂无");
   } else {
@@ -2254,7 +2358,7 @@ export async function generateDashboard(
     }
   }
 
-  lines.push("", "## 3. 高频核心资产（Top Recalled）", "");
+  lines.push("", "## 4. 高频核心资产（Top Recalled）", "");
   if (topRecalled.length === 0) {
     lines.push("- 暂无召回记录（使用 `zhi_search` / `zhi_read` 后自动累积）");
   } else {
@@ -2268,7 +2372,7 @@ export async function generateDashboard(
     }
   }
 
-  lines.push("", "## 4. 即将软退休的孤立冷页（未来 14 天内）", "");
+  lines.push("", "## 5. 即将软退休的孤立冷页（未来 14 天内）", "");
   if (upcomingRetire.length === 0) {
     lines.push("- 暂无");
   } else {
@@ -2279,7 +2383,7 @@ export async function generateDashboard(
     }
   }
 
-  lines.push("", "## 5. 空间分布（热 / 全部活跃）", "");
+  lines.push("", "## 6. 空间分布（热 / 全部活跃）", "");
   if (spaceStats.size === 0) {
     lines.push("- 暂无活跃 Wiki 页面");
   } else {

@@ -76,7 +76,7 @@
 | 节拍 | 触发方式 | 执行内容 | 是否调 Chat LLM |
 | :--- | :--- | :--- | :--- |
 | **1. 会话轻捕获** | 宿主 `Stop` / `PreCompact` / `SessionEnd` / `turn/end` Hook | 非阻塞写入 `staging/inbox/<harness>-<session>.jsonl` | **否**（0 延迟） |
-| **2. 每日定时巩固** | macOS `launchd` 每天 **23:00**（睡眠唤醒自动补跑）；或手动 `zhi consolidate --daily [--harness <name>]` | 按来源分桶执行无头巩固，跳过 `in-host` 桶并记 `deferredHarnesses`；更新 `working/daily/`、`working/active.md`、`wiki/`、偏好候选池与增量索引 | **仅对有新数据的无头桶调用** |
+| **2. 每日定时巩固（机器自动合并）** | macOS `launchd` 每天 **23:00**（睡眠唤醒自动补跑）；或手动 `zhi consolidate --daily [--harness <name>]` | 相当于自动代人执行常规合并：按来源分桶执行无头巩固，跳过 `in-host` 桶并记 `deferredHarnesses`；更新 `working/daily/`、`working/active.md`、`working/tasks/`、偏好候选池与增量索引；**所有人工编辑冲突一律保留在 `staging/conflicts/` 交由人通过 `/zhi-review` 决策** | **仅对有新数据的无头桶调用** |
 | **3. 每周深度维护** | macOS `launchd` 每周日 **23:30**；或手动 `zhi consolidate --weekly` | 清理过期 TTL 条目、淘汰超 30 天单次候选、将超 365 天 0 召回且无入链的孤立冷页软标为 `retired`、检测高相似度重复候选对、刷新 `wiki/_dashboard.md`、轮转超 300 行的 `wiki/log.md` 至 `wiki/logs/log-YYYY-MM.md` | **否**（纯本地确定性规则；深度合并通过宿主内 `/zhi-review` 按需执行） |
 
 ### `launchd` 环境与管理

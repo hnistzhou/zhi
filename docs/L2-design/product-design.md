@@ -113,15 +113,16 @@
 3. **源头防碎片 + 周期合并**：主动摄入巩固时注入同空间已有页面清单，**优先更新已有页面（Update-in-Place）而非新建碎片页**；巡检用向量相似度（`cosine > 0.88`）识别疑似重复页对，经 `/zhi-review` 合并后旧碎片标 `superseded`。
 4. **长期孤立冷页软退休**：对 `pinned: false`、超过 **365 天** 0 召回且无其他活跃页 `[[双链]]` 指向的孤立页面，自动标 `status: retired` 退出默认检索（物理文件保留，`include_history: true` 随时可查）。
 
-### 6.3 零 GUI 发现与统一 5 Skill 交互入口
-- **自动知识驾驶舱（`wiki/_dashboard.md`）**：纯 Markdown 派生视图（Obsidian / 编辑器直接打开，顺 `[[双链]]` 跳转），一页聚合：待处理冲突、疑似重复页对、最近 7 天新增/更新、高频核心资产、即将软退休冷页。
-- **三端统一 5 Skill**（DSH 为 `zhi-*`，Antigravity / Codex 插件内短名）：
+### 6.3 零 GUI 发现与统一 4 Skill 交互入口
+- **自动知识驾驶舱（`wiki/_dashboard.md`）**：纯 Markdown 派生视图（Obsidian / 编辑器直接打开，顺 `[[双链]]` 跳转），一页聚合具体条目（非空洞数字）：待处理冲突、待沉淀会话具体预览、待晋升偏好候选、疑似重复页对、近期日常任务（供升格进 Wiki）、最近 7 天 Wiki 更新、高频核心资产、即将软退休冷页。
+- **三端统一 4 Skill**（DSH 为 `zhi-*`，Antigravity / Codex 插件内短名，Codex 呼出为 `$zhi:<name>`）：
   1. `zhi-remember`：记结论（偏好入 `profile/`，显式总结直接写 `wiki/`）；
   2. `zhi-ingest`：收外部资料（URL/PDF/MD 存 `raw/` 并立即策展进 `wiki/`）；
   3. `zhi-search`：全量混合检索与顺链深入阅读；
-  4. `zhi-review`：整理与拍板（消化积压会话进 `working/` 与 `profile/` + 驾驶舱冲突/重复/任务升格/老化页决策）；
-  5. `zhi-status`：只读体检与开关（统计、`doctor`、红灯摘要、召回审计、暂停/恢复捕获）。
-- **维护节奏**：平时 0 维护；发现单条错误即时口头纠偏或手改 `.md`；每 1–2 周看一眼 `_dashboard.md` 或执行一次 `/zhi-review` 批量处理红灯项。
+  4. `zhi-review`：全景只读盘点 + 人工决策入口（合并原 `status` / `consolidate` / `garden`）：先只读展示统计、`doctor` 体检、具体待沉淀会话预览、冲突差异、重复页与近期任务，**不直接动手修改，末尾列出选项由用户决策后再执行**（也支持暂停/恢复捕获）。
+- **人工 Review vs 晚间定时自动合并**：
+  - 手动 `/zhi-review`：默认先看具体清单、由人拍板后再操作；
+  - 晚间定时任务（`launchd` 23:00 / 宿主内定时任务）：相当于机器代用户自动完成常规合并与沉淀（会话沉淀、双阶偏好晋升、TTL 清理与孤立冷页软退休），**但 `staging/conflicts/` 中的人工编辑冲突永远保留由人决策**，绝不自动覆盖。
 - **领域空间**：除自动识别 Git 仓库空间 `space:<repo>` 外，支持在 `config.yaml` 声明稳定非代码领域空间（如 `space:ai-engineering`、`space:product-design`），避免非代码知识堆积到 `general/`。
 
 ---

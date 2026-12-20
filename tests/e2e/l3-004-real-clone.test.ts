@@ -373,11 +373,11 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
     expect(realAfter).toEqual(realBefore);
   }, 30_000);
 
-  test("Case 2A: unified 5 skills (/zhi-review & /zhi-ingest) & real MCP dashboard conflict inspection (non-destructive on isolated clone)", async () => {
+  test("Case 2A: unified 4 skills (read-first /zhi-review & /zhi-ingest) & real MCP dashboard conflict inspection (non-destructive on isolated clone)", async () => {
     const realBefore = await snapshotRealStoreState();
     const { cloneHome } = await createIsolatedZhiClone();
 
-    // Verify unified 5 skills are shipped for Antigravity, Codex, AND DSH (native ctx.skills provider)
+    // Verify unified 4 skills are shipped for Antigravity, Codex, AND DSH (native ctx.skills provider)
     const agyReview = await readFile(
       path.join(REPO_ROOT, "adapters/antigravity/skills/review/SKILL.md"),
       "utf8",
@@ -391,8 +391,9 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
       "utf8",
     );
     expect(agyReview).toContain('action: "dashboard"');
-    expect(agyReview).toContain('action: "consolidate_prepare"');
+    expect(agyReview).toContain("Phase 1: Read-Only Full Report");
     expect(codexReview).toContain('action: "dashboard"');
+    expect(codexReview).toContain("Phase 1: Read-Only Full Report");
     expect(agyIngest).toContain('harness: "ingest"');
 
     const dshMod = await import(path.join(REPO_ROOT, "adapters/dsh/src/index.mjs"));
@@ -424,14 +425,13 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
       "zhi-remember",
       "zhi-review",
       "zhi-search",
-      "zhi-status",
     ]);
     const dshReview = dshSkills.find((s) => s.name === "zhi-review")!;
     const dshIngest = dshSkills.find((s) => s.name === "zhi-ingest")!;
     const dshReviewBody = await dshProviders[0]!.get(dshReview);
     const dshIngestBody = await dshProviders[0]!.get(dshIngest);
     expect(dshReviewBody?.content).toContain('action: "dashboard"');
-    expect(dshReviewBody?.content).toContain('action: "consolidate_prepare"');
+    expect(dshReviewBody?.content).toContain("Phase 1: Read-Only Full Report");
     expect(dshIngestBody?.content).toContain('harness: "ingest"');
 
     // Run real stdio MCP server against isolated clone to execute zhi_status(action="dashboard")

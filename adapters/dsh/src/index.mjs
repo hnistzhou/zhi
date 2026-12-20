@@ -557,7 +557,7 @@ export function apply(ctx, config = {}) {
     });
   }
 
-  // Register native DSH skills (/zhi-remember, /zhi-ingest, /zhi-search, /zhi-review, /zhi-status) via ctx.inject(["skills"]).
+  // Register native DSH skills (/zhi-remember, /zhi-ingest, /zhi-search, /zhi-review) via ctx.inject(["skills"]).
   // IMPORTANT: In Cordis 4.2+, accessing ctx.skills without declaring "skills" in inject throws
   // `Error: cannot get property "skills" without inject`. Using ctx.inject(["skills"], ...) first
   // safely defers until @deepseek-ai/dsh-skill is ready (regardless of mount order) without
