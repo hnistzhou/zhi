@@ -27,6 +27,7 @@ Auto-merge everything conflict-free, and surface only conflicts or human-judgmen
    - **已自动合并摘要**：用 1–3 行简明列出本次自动沉淀的会话/任务与写入路径（若本次无待沉淀会话，写 `本次无新增待沉淀会话`）。
    - **有冲突 / 需你决策的部分（仅当存在时展开）**：
      - **人工编辑冲突（`staging/conflicts/`）**：读取原文件与 `.proposed.md`，每条用 1–2 行说明差异并给出选项（保留人工 / 合并指定改动 / 丢弃提案），**等待用户拍板，绝不擅自覆盖**。
-     - **疑似重复 Wiki 页对（`cosine >= 0.88`）或即将软退休冷页**：每条 1 行说明并交由用户决定是否合并/钉选。
+     - **疑似重复 Wiki 页对（`cosine >= 0.88`）或即将软退休冷页**：每条 1 行说明并交由用户决定是否合并/钉选；若用户要恢复已归档条目，调用 `zhi_status(action="restore", target="<id|uri|path>")` 一键恢复。
+     - **待重压缩精简项（`compactionCandidatesCount > 0`）**：若 `profile/preferences.md` 或单篇 Wiki 超过 token/更新次数阈值，每条 1 行标出路径与 token 数请用户确认；用户确认后生成精简版并调用 `zhi_status(action="compact", target="<path>", content="<compacted-md>")`（系统自动将压缩前全文备份至 `raw/` 并写入 `sources`）。
    - **无任何冲突与红灯项时**：直接完成汇报，不反问确认（若近 14 天有新 `working/tasks/`，可用 1 行顺带提示“如需将某条任务升格进 Wiki 可直接告知”）。
    - **底部状态（严格 1 行）**：`状态：捕获 active · 体检 7/7 OK · wiki X / tasks Y / daily Z / profile P / raw R`（仅当 `doctor` 有告警时另起 1 行说明）。
