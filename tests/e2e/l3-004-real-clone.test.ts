@@ -163,7 +163,34 @@ async function createIsolatedZhiClone(): Promise<{
         )
         .get() as { id: string; path: string } | null;
 
-      if (coldRow && decRow) {
+      if (coldRow) {
+        // Close raw DB handle before writing any optional synthetic seed inside cloneHome
+        cloneDb.close();
+        let resolvedDecisionPath = decRow?.path;
+        let resolvedDecisionId = decRow?.id;
+        if (!resolvedDecisionPath || !resolvedDecisionId) {
+          const cloneStore = ZhiStore.openLocal(cloneHome);
+          const cloneIdx = ZhiIndex.openForStore(cloneStore);
+          try {
+            const seededDec = await rememberItem(
+              cloneStore,
+              cloneIdx,
+              {
+                title: "zhi 项目统一使用 Bun 运行测试",
+                content: "统一使用 bun test 运行测试，不引入 npm test。",
+                scope: "space:zhi",
+                kind: "decision",
+                author: "ai",
+              },
+              { now: new Date("2026-12-19T12:00:00Z") },
+            );
+            resolvedDecisionPath = seededDec.path;
+            resolvedDecisionId = seededDec.id;
+          } finally {
+            cloneIdx.close();
+          }
+        }
+
         // If the real ~/.zhi currently has 0 unresolved conflicts, seed one synthetic
         // conflict proposal strictly inside the isolated clone so Case 2A always tests
         // dashboard conflict inspection without mutating real ~/.zhi.
@@ -191,8 +218,8 @@ async function createIsolatedZhiClone(): Promise<{
               ? "agent isolation patterns"
               : coldRow.title,
           coldDocId: coldRow.id,
-          decisionPath: decRow.path,
-          decisionId: decRow.id,
+          decisionPath: resolvedDecisionPath,
+          decisionId: resolvedDecisionId,
         };
       }
     } finally {
