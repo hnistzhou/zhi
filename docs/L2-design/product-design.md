@@ -108,7 +108,7 @@
   - **C 档主动 `zhi_search`**：**搜索全量活跃库**（避免锁死低频高价值排障/决策），排序上热知识优先于冷知识，受 `top_k` 截断不爆 Prompt。
 
 ### 6.2 C 档状态驱动软归档、可恢复与留史重压缩（不删物理原文件）
-1. **活跃事项永不硬退（`lifecycle.active_auto_retire: false`）**：`kind: active` 与 `task_state: ongoing` 进行中事项绝不因年龄或数量自动归档；A 档超出独立配额时仅做最新优先折叠并明示剩余条数与展开命令。
+1. **活跃事项不因年龄/数量硬退，但长期无活动条自动软归档（`lifecycle.active_auto_retire: false` + `active_stale_archive_days: 30`）**：仍在推进的活跃事项（持续被提及更新、未带日期的手写说明或 `[pinned]`）永不硬退，A 档超限仅折叠并明示总数；`working/active.md` 写入走尾部追加与同名原地续期，若某条带日期的 `active` 小节连续超过 `active_stale_archive_days`（默认 30 天）零更新，则自动移出 `active.md` 并完整留存为 `working/tasks/active-archived-*.md`（`status: retired`）+ `raw/` 快照，保持 `active.md` 清爽且随时可 `--history` 检索与 `zhi restore` 恢复。
 2. **已完结流水软归档（可恢复、可检索）**：超过 `daily_archive_days`（默认 30 天）的 `working/daily/`、超过 `completed_task_archive_days`（默认 90 天）未召回的已完结 `working/tasks/`，以及超过 `wiki_orphan_archive_days`（默认 365 天）无入链无召回的孤立冷 `wiki/` 页，统一软标 `status: retired` 退出默认检索与 SQL 向量扫描集（物理文件保留，`include_history: true` 随时可查，并可通过 `zhi restore <id>` / `zhi_status(action="restore")` 一键恢复 `active`）。
 3. **演进替代淘汰**：新结论推翻旧结论时建立 `supersedes`，旧页标 `status: superseded`，立刻退出默认检索。
 4. **源头防碎片 + 留史重压缩**：主动摄入巩固优先 Update-in-Place；当 `profile/preferences.md` 超过 `preferences_warn_tokens`（默认 `800t`）或单篇 `wiki` 超过 `wiki_page_warn_tokens`（默认 `3500t`）/`≥ 5` 次追加更新时，`/zhi-review` 标红提示压缩；执行 `zhi compact` / `zhi_status(action="compact")` 时**强制先将压缩前全文快照写入不可变 `raw/`（`source_channel: compaction-archive`）并写入新文 `sources`**，确保零原文丢失。

@@ -58,6 +58,7 @@ export const DEFAULT_CONFIG: ZhiConfig = {
   },
   lifecycle: {
     active_auto_retire: false,
+    active_stale_archive_days: 30,
     completed_task_archive_days: 90,
     daily_archive_days: 30,
     wiki_orphan_archive_days: 365,
@@ -462,6 +463,9 @@ export class ZhiStore {
         active_auto_retire:
           parsed.lifecycle?.active_auto_retire ??
           DEFAULT_CONFIG.lifecycle.active_auto_retire,
+        active_stale_archive_days:
+          parsed.lifecycle?.active_stale_archive_days ??
+          DEFAULT_CONFIG.lifecycle.active_stale_archive_days,
         completed_task_archive_days:
           parsed.lifecycle?.completed_task_archive_days ??
           DEFAULT_CONFIG.lifecycle.completed_task_archive_days,

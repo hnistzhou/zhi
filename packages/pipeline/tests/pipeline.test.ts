@@ -5,12 +5,14 @@ import path from "node:path";
 import {
   ZhiStore,
   parseMarkdownDocument,
+  serializeMarkdownDocument,
   writeDocumentAsAi,
 } from "@zhi/core";
 import { ZhiIndex } from "@zhi/index-sqlite";
 import {
   type ConsolidationExtractionPayload,
   type LlmClient,
+  archiveStaleActiveSections,
   captureHookEvent,
   consolidate,
   convertPdfXmlToMarkdown,
@@ -19,6 +21,7 @@ import {
   lintStore,
   readAudit,
   rememberItem,
+  restoreItem,
 } from "../src/index.ts";
 
 const tempDirs: string[] = [];
@@ -370,6 +373,116 @@ describe("Consolidation, Provenance Gate, TTL Decay, and Lint", () => {
       // Lint should catch the broken [[missing-link]] wikilink
       const lint = await lintStore(store, new Date("2026-12-18T10:00:00Z"));
       expect(lint.issues.some((i) => i.code === "broken_wikilink")).toBe(true);
+    } finally {
+      index.close();
+    }
+  });
+
+  test("working/active.md appends & refreshes without overwriting, and archives stale inactive sections reversibly", async () => {
+    const { store, index } = await makeFixture();
+
+    try {
+      // Seed working/active.md with: 1 human undated note + 1 stale dated section (>30d) + 1 recent dated section
+      const activeSnap = await store.storage.read("working/active.md");
+      const activeDoc = parseMarkdownDocument(activeSnap!.content);
+      await store.storage.write(
+        "working/active.md",
+        serializeMarkdownDocument({
+          frontmatter: { ...activeDoc.frontmatter, last_ai_hash: null },
+          body: [
+            "# Active Focus",
+            "",
+            "- 人工手写常驻提醒：本周重点关注稳定性。",
+            "",
+            "## 长期未推进的旧调研 (2026-10-15)",
+            "",
+            "超过 60 天未更新的搁置事项，应被自动移出 active.md 并留档。",
+            "",
+            "## 渐进式加载重构 (2026-12-15)",
+            "",
+            "已完成 Batch 1-3，待补充最终压测。",
+          ].join("\n"),
+        }),
+      );
+
+      await captureHookEvent(store, {
+        harness: "codex",
+        event: "Stop",
+        sessionId: "s-active-1",
+        scope: "space:zhi",
+        role: "assistant",
+        text: "Continue progressive loading refactor and also track new RDMA tuning workstream.",
+      });
+
+      const mockLlm: LlmClient = {
+        async completeJson<T>(_sys: string, userPrompt: string): Promise<T> {
+          const rawMatch = /\[(raw:[0-9A-Z]+)\]/.exec(userPrompt);
+          const validRaw = rawMatch?.[1] ?? "";
+          const payload: ConsolidationExtractionPayload = {
+            items: [
+              {
+                // Matches existing title -> should refresh date & content in-place without duplicating
+                title: "渐进式加载重构",
+                content: "已完成 Batch 4 与全量测试，待观察两周线上效果。",
+                scope: "personal",
+                kind: "active",
+                sources: [validRaw],
+              },
+              {
+                // Brand new ongoing workstream -> should append cleanly
+                title: "RDMA 拥塞调优",
+                content: "待下周压测验证双通道限速策略。",
+                scope: "personal",
+                kind: "active",
+                sources: [validRaw],
+              },
+            ],
+          };
+          return payload as T;
+        },
+      };
+
+      const now = new Date("2026-12-20T12:00:00Z");
+      const report = await consolidate(store, index, { llm: mockLlm, now });
+
+      const updatedActive = parseMarkdownDocument(
+        (await store.storage.read("working/active.md"))!.content,
+      ).body;
+
+      // 1. Human undated note preserved verbatim
+      expect(updatedActive).toContain("人工手写常驻提醒：本周重点关注稳定性。");
+      // 2. Existing active title refreshed in-place (not duplicated!)
+      expect(updatedActive.match(/## 渐进式加载重构/g)?.length).toBe(1);
+      expect(updatedActive).toContain("## 渐进式加载重构 (2026-12-20)");
+      expect(updatedActive).toContain("待观察两周线上效果");
+      // 3. New active item appended cleanly
+      expect(updatedActive).toContain("## RDMA 拥塞调优 (2026-12-20)");
+      // 4. Stale >30d section pruned out of active.md and archived reversibly into working/tasks/ + raw/
+      expect(updatedActive).not.toContain("长期未推进的旧调研");
+      const archivedTaskPath = report.retiredExpired.find((p) =>
+        p.includes("active-archived-"),
+      );
+      expect(archivedTaskPath).toBeTruthy();
+
+      // Default search hides archived stale item; includeHistory finds it; restoreItem reactivates it
+      const defaultHits = await index.search({
+        query: "长期未推进的旧调研 搁置事项",
+        includeHistory: false,
+      });
+      expect(defaultHits.hits.some((h) => h.path === archivedTaskPath)).toBe(false);
+
+      const historyHits = await index.search({
+        query: "长期未推进的旧调研 搁置事项",
+        includeHistory: true,
+      });
+      expect(historyHits.hits.some((h) => h.path === archivedTaskPath)).toBe(true);
+
+      const restored = await restoreItem(store, index, archivedTaskPath!, { now });
+      expect(restored.restored).toBe(true);
+
+      // Direct helper sanity check: no remaining stale sections -> returns empty
+      const secondSweep = await archiveStaleActiveSections(store, index, 30, now);
+      expect(secondSweep).toEqual([]);
     } finally {
       index.close();
     }

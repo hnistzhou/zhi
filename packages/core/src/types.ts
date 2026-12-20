@@ -109,6 +109,7 @@ export interface CompactionTriggersConfig {
 
 export interface LifecycleConfig {
   active_auto_retire: boolean;
+  active_stale_archive_days: number;
   completed_task_archive_days: number;
   daily_archive_days: number;
   wiki_orphan_archive_days: number;

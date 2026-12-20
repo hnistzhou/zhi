@@ -1136,8 +1136,8 @@ Rules:
 3. Choose the right kind:
    - "concept" / "decision" / "playbook": durable curated wiki knowledge (concepts explain what; decisions explain why; playbooks explain how-to / pitfalls)
    - "preference" / "interest" / "principle": durable cross-project personal habits or principles (scope: "personal")
-   - "active": short-term ongoing focus (include ttl_days, e.g. 14)
-   - "task": completed key task retrospective
+   - "active": ONLY genuinely unfinished multi-session workstreams, pending verifications, or active blockers that must carry over across sessions (set ttl_days: null unless the user specified a deadline; do NOT use for finished tasks or casual one-off ideas)
+   - "task": completed key task retrospective, findings, or conclusions
 4. Prefer updating an existing active wiki page instead of creating duplicate fragments: if an item expands an existing page listed in the active wiki catalog, set "update_target_id" to that page's ID; otherwise set "update_target_id": null.
 5. If a new decision or fact contradicts an existing active item ID provided in context, put the old ID in "supersedes" (and set "update_target_id": null).
 
@@ -1152,7 +1152,7 @@ Rules:
 3. Every extracted item MUST include at least one valid "raw:<id>" from the provided input in "sources". Never invent sources.
 4. Choose ONLY from these allowed kinds:
    - "preference" / "interest" / "principle": durable cross-project personal habits or preferences (scope: "personal")
-   - "active": short-term ongoing focus (include ttl_days, e.g. 14)
+   - "active": ONLY genuinely unfinished multi-session workstreams, pending verifications, or active blockers that must carry over across sessions (set ttl_days: null unless the user specified a deadline; do NOT use for finished tasks or unconfirmed one-off ideas)
    - "task": completed key task retrospective, technical findings, or conclusions stored in working/tasks/ for B-tier pre-recall and C-tier search
 
 Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days", "update_target_id" }]}.`;
@@ -1165,6 +1165,303 @@ const WIKI_CURATED_KINDS = new Set<DocumentKind>([
 
 function isWikiCurationBucket(harness: string): boolean {
   return harness.trim().toLowerCase() === "ingest";
+}
+
+interface ActiveSectionBlock {
+  title: string;
+  dateStr: string | null;
+  pinned: boolean;
+  block: string;
+}
+
+function parseActiveSections(body: string): {
+  preamble: string;
+  sections: ActiveSectionBlock[];
+} {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const preambleLines: string[] = [];
+  const rawSections: string[][] = [];
+  let current: string[] | null = null;
+
+  for (const line of lines) {
+    if (line.startsWith("## ")) {
+      if (current) rawSections.push(current);
+      current = [line];
+    } else if (current) {
+      current.push(line);
+    } else {
+      preambleLines.push(line);
+    }
+  }
+  if (current) rawSections.push(current);
+
+  const sections: ActiveSectionBlock[] = rawSections.map((secLines) => {
+    const heading = secLines[0]!.slice(3).trim();
+    const dateMatch = /\((\d{4}-\d{2}-\d{2})\)\s*$/.exec(heading);
+    const dateStr = dateMatch ? dateMatch[1]! : null;
+    const title = dateMatch ? heading.slice(0, dateMatch.index).trim() : heading;
+    const block = secLines.join("\n").trim();
+    const pinned = /\[pinned\]/i.test(heading) || /<!--\s*pinned\s*-->/i.test(block);
+    return { title, dateStr, pinned, block };
+  });
+
+  return {
+    preamble: preambleLines.join("\n").trimEnd(),
+    sections,
+  };
+}
+
+function serializeActiveSections(
+  preamble: string,
+  sections: ActiveSectionBlock[],
+): string {
+  const parts: string[] = [];
+  if (preamble.trim()) parts.push(preamble.trimEnd());
+  for (const s of sections) {
+    if (s.block.trim()) parts.push(s.block.trim());
+  }
+  return parts.join("\n\n");
+}
+
+function normalizeActiveTitleKey(title: string): string {
+  return title.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Append or refresh an ongoing workstream section in working/active.md without
+ * overwriting unrelated sections or clobbering human-authored notes.
+ */
+async function upsertActiveFocusSection(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  item: ExtractedProposal,
+  verifiedSources: string[],
+  now: Date,
+  embedder?: EmbeddingProvider,
+): Promise<{ path: string; outcome: "written" | "conflict_preserved"; conflictPath?: string }> {
+  const nowIso = now.toISOString();
+  const stamp = nowIso.slice(0, 10);
+  const activePath = "working/active.md";
+  const existingSnap = await store.storage.read(activePath);
+  const newBlock = `## ${item.title.trim()} (${stamp})\n\n${item.content.trim()}\n<!-- source: ${verifiedSources.join(", ")} -->`;
+
+  if (!existingSnap) {
+    const newDoc: ZhiDocument = {
+      frontmatter: {
+        id: generateUlid(now.getTime()),
+        uri: "zhi://personal/active",
+        scope: "personal",
+        kind: "active",
+        status: "active",
+        pinned: false,
+        ttl_days: null,
+        task_state: "ongoing",
+        sources: verifiedSources,
+        entities: item.entities ?? [],
+        supersedes: [],
+        superseded_by: null,
+        created_at: nowIso,
+        updated_at: nowIso,
+        last_ai_hash: null,
+      },
+      body: `# Active Focus\n\n${newBlock}`,
+    };
+    const res = await writeDocumentAsAi(store.storage, activePath, newDoc, now);
+    if (res.outcome === "written" && index) {
+      await index.upsertFile(store, res.path, embedder);
+    }
+    return res.outcome === "written"
+      ? { path: res.path, outcome: "written" }
+      : { path: activePath, outcome: "conflict_preserved", conflictPath: res.conflictPath };
+  }
+
+  const existing = parseMarkdownDocument(existingSnap.content);
+  const parsed = parseActiveSections(existing.body);
+  const key = normalizeActiveTitleKey(item.title);
+  const existingIdx = parsed.sections.findIndex(
+    (s) => normalizeActiveTitleKey(s.title) === key,
+  );
+
+  if (existingIdx >= 0) {
+    // Refresh matching active item's date stamp and latest progress in-place (keeps it alive!)
+    parsed.sections[existingIdx] = {
+      title: item.title.trim(),
+      dateStr: stamp,
+      pinned: parsed.sections[existingIdx]!.pinned,
+      block: newBlock,
+    };
+  } else {
+    parsed.sections.push({
+      title: item.title.trim(),
+      dateStr: stamp,
+      pinned: false,
+      block: newBlock,
+    });
+  }
+
+  const updatedDoc: ZhiDocument = {
+    frontmatter: {
+      ...existing.frontmatter,
+      status: "active",
+      task_state: "ongoing",
+      sources: Array.from(new Set([...existing.frontmatter.sources, ...verifiedSources])),
+      entities: Array.from(
+        new Set([...existing.frontmatter.entities, ...(item.entities ?? [])]),
+      ),
+      updated_at: nowIso,
+    },
+    body: serializeActiveSections(parsed.preamble || "# Active Focus", parsed.sections),
+  };
+
+  // Preserve human-edited ownership (last_ai_hash === null) while safely appending/updating the dated AI section
+  if (existing.frontmatter.last_ai_hash === null) {
+    await store.storage.write(
+      activePath,
+      serializeMarkdownDocument(updatedDoc),
+      existingSnap.etag,
+    );
+    if (index) await index.upsertFile(store, activePath, embedder);
+    return { path: activePath, outcome: "written" };
+  }
+
+  const res = await writeDocumentAsAi(store.storage, activePath, updatedDoc, now);
+  if (res.outcome === "written") {
+    if (index) await index.upsertFile(store, res.path, embedder);
+    return { path: res.path, outcome: "written" };
+  }
+  return { path: activePath, outcome: "conflict_preserved", conflictPath: res.conflictPath };
+}
+
+/**
+ * Move dated sections in working/active.md that have had zero updates for longer than
+ * `staleDays` into soft-archived working/tasks/ records + immutable raw/ snapshots,
+ * keeping working/active.md clean while ensuring archived items stay searchable & restorable.
+ * Undated human notes and [pinned] sections are never touched.
+ */
+export async function archiveStaleActiveSections(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  staleDays: number,
+  now: Date = new Date(),
+  embedder?: EmbeddingProvider,
+): Promise<string[]> {
+  if (staleDays <= 0) return [];
+  const activePath = "working/active.md";
+  const snap = await store.storage.read(activePath);
+  if (!snap) return [];
+
+  let doc: ZhiDocument;
+  try {
+    doc = parseMarkdownDocument(snap.content);
+  } catch {
+    return [];
+  }
+
+  const parsed = parseActiveSections(doc.body);
+  if (parsed.sections.length === 0) return [];
+
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+  const kept: ActiveSectionBlock[] = [];
+  const stale: ActiveSectionBlock[] = [];
+
+  for (const sec of parsed.sections) {
+    if (!sec.dateStr || sec.pinned) {
+      kept.push(sec);
+      continue;
+    }
+    const secTs = Date.parse(`${sec.dateStr}T00:00:00.000Z`);
+    if (Number.isNaN(secTs)) {
+      kept.push(sec);
+      continue;
+    }
+    const inactiveDays = (nowMs - secTs) / 86_400_000;
+    if (inactiveDays > staleDays) {
+      stale.push(sec);
+    } else {
+      kept.push(sec);
+    }
+  }
+
+  if (stale.length === 0) return [];
+
+  const archivedPaths: string[] = [];
+  const yyyy = nowIso.slice(0, 4);
+  const mm = nowIso.slice(5, 7);
+
+  for (let i = 0; i < stale.length; i++) {
+    const sec = stale[i]!;
+    const rawId = generateUlid(nowMs + i);
+    const rawPath = `raw/${yyyy}/${mm}/${rawId}.raw.md`;
+    await store.storage.write(
+      rawPath,
+      serializeRawDocument({
+        frontmatter: {
+          id: rawId,
+          uri: `zhi://raw/${rawId}`,
+          scope: "personal",
+          kind: "raw",
+          source_channel: "active-stale-archive",
+          source_ref: `zhi://personal/active#${slugify(sec.title)}`,
+          title: `Stale active focus archived: ${sec.title}`,
+          content_hash: hashBody(sec.block),
+          attachment: null,
+          ingested_at: nowIso,
+        },
+        body: sec.block,
+      }),
+      null,
+    );
+    if (index) await index.upsertFile(store, rawPath, embedder);
+
+    // Extract any original raw:<id> references embedded in the section comment
+    const existingRawRefs = Array.from(
+      sec.block.matchAll(/raw:[0-9A-HJKMNP-TV-Z]{26}/g),
+    ).map((m) => m[0]);
+    const sources = Array.from(new Set([...existingRawRefs, `raw:${rawId}`]));
+
+    const taskSlug = `active-archived-${slugify(sec.title)}`;
+    const taskPath = `working/tasks/${taskSlug}.md`;
+    const taskDoc: ZhiDocument = {
+      frontmatter: {
+        id: generateUlid(nowMs + 100 + i),
+        uri: `zhi://working/tasks/${taskSlug}`,
+        scope: "personal",
+        kind: "task",
+        status: "retired",
+        pinned: false,
+        ttl_days: null,
+        task_state: "completed",
+        supersedes: [],
+        superseded_by: null,
+        sources,
+        entities: [],
+        created_at: `${sec.dateStr}T00:00:00.000Z`,
+        updated_at: nowIso,
+        last_ai_hash: null,
+      },
+      body: `# ${sec.title} (Archived Inactive Active Focus)\n\n${sec.block}`,
+    };
+    await store.storage.write(taskPath, serializeMarkdownDocument(taskDoc));
+    if (index) await index.upsertFile(store, taskPath, embedder);
+    archivedPaths.push(taskPath);
+  }
+
+  const nextActive: ZhiDocument = {
+    frontmatter: {
+      ...doc.frontmatter,
+      updated_at: nowIso,
+    },
+    body: serializeActiveSections(parsed.preamble || "# Active Focus", kept),
+  };
+  await store.storage.write(
+    activePath,
+    serializeMarkdownDocument(nextActive),
+    snap.etag,
+  );
+  if (index) await index.upsertFile(store, activePath, embedder);
+
+  return archivedPaths;
 }
 
 interface BucketMaterialized {
@@ -1661,6 +1958,29 @@ async function applyExtractedPayload(
       }
     }
 
+    // Append/refresh into shared working/active.md instead of overwriting the whole file
+    if (effectiveKind === "active") {
+      try {
+        const activeRes = await upsertActiveFocusSection(
+          store,
+          index,
+          item,
+          verifiedSources,
+          now,
+          context.embedder,
+        );
+        if (activeRes.outcome === "written") {
+          wikiWriteCount++;
+          writtenPaths.push(activeRes.path);
+        } else if (activeRes.conflictPath) {
+          conflictPaths.push(activeRes.conflictPath);
+        }
+      } catch {
+        // Skip malformed active focus item without aborting batch
+      }
+      continue;
+    }
+
     const safeScope = normalizeExtractedScope(item.scope, "personal");
     const slug = slugify(item.title);
     const target = targetPathForDoc(safeScope, effectiveKind, slug, nowIso);
@@ -1674,16 +1994,10 @@ async function applyExtractedPayload(
         kind: effectiveKind,
         status: "active",
         pinned: false,
-        ttl_days:
-          item.ttl_days ??
-          (effectiveKind === "active" && config.lifecycle.active_auto_retire
-            ? config.budgets.active_default_ttl_days
-            : null),
-        ...(effectiveKind === "active"
-          ? { task_state: "ongoing" as const }
-          : effectiveKind === "task"
-            ? { task_state: "completed" as const }
-            : {}),
+        ttl_days: item.ttl_days ?? null,
+        ...(effectiveKind === "task"
+          ? { task_state: "completed" as const }
+          : {}),
         supersedes: effectiveSupersedes,
         superseded_by: null,
         sources: verifiedSources,
@@ -1928,6 +2242,14 @@ export async function applyConsolidation(
     }
     await store.storage.delete(manifestPath);
 
+    const archivedStaleActive = await archiveStaleActiveSections(
+      store,
+      index,
+      config.lifecycle.active_stale_archive_days,
+      now,
+      options?.embedder,
+    );
+
     if (applied.writtenPaths.some((p) => p.startsWith("wiki/"))) {
       await refreshWikiIndexes(store, index, now);
     }
@@ -1941,6 +2263,7 @@ export async function applyConsolidation(
         ...applied.writtenPaths.map((p) => `Updated ${p}`),
         ...applied.autoPromotedPreferences.map((t) => `Auto-promoted preference: ${t}`),
         ...applied.conflictPaths.map((p) => `Conflict preserved -> ${p}`),
+        ...archivedStaleActive.map((p) => `Archived stale active section -> ${p}`),
       ],
       nowIso,
     );
@@ -1955,7 +2278,7 @@ export async function applyConsolidation(
     await recordAudit(store, {
       action: "consolidate",
       harness: targetHarness,
-      summary: `mode=in-host written=${applied.writtenPaths.length} promoted=${applied.autoPromotedPreferences.length} conflicts=${applied.conflictPaths.length}`,
+      summary: `mode=in-host written=${applied.writtenPaths.length} promoted=${applied.autoPromotedPreferences.length} conflicts=${applied.conflictPaths.length} archived_stale=${archivedStaleActive.length}`,
       refs: manifest.rawIds.map((id) => `raw:${id}`),
       timestamp: nowIso,
     });
@@ -1970,7 +2293,7 @@ export async function applyConsolidation(
       autoPromotedPreferences: applied.autoPromotedPreferences,
       prunedCandidates: 0,
       rejectedUnprovenanced: applied.rejectedUnprovenanced,
-      retiredExpired: [],
+      retiredExpired: archivedStaleActive,
       processedHarnesses: manifest.inboxFiles.length > 0 ? [targetHarness] : [],
       deferredHarnesses: {},
       failedHarnesses: {},
@@ -2270,6 +2593,17 @@ export async function consolidate(
         }
       }
     }
+
+    // Prune stale inactive dated sections (> active_stale_archive_days) out of working/active.md
+    // into soft-archived working/tasks/ + raw/ snapshots (searchable via --history & restorable)
+    const archivedStaleActive = await archiveStaleActiveSections(
+      store,
+      index,
+      config.lifecycle.active_stale_archive_days,
+      now,
+      options?.embedder,
+    );
+    retiredExpired.push(...archivedStaleActive);
 
     // Weekly/daily housekeeping: prune stale single-observation candidates & rotate oversized wiki/log.md
     let prunedCandidates = 0;
