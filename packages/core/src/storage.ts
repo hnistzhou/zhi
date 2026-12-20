@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   appendFile,
   mkdir,
@@ -74,6 +74,7 @@ export interface StorageBackend {
     content: string,
     expectedEtag?: string | null,
   ): Promise<WriteResult>;
+  writeBinary?(logicalPath: string, data: Uint8Array): Promise<WriteResult>;
   append(logicalPath: string, line: string): Promise<void>;
   ensureDir(logicalPrefix: string): Promise<void>;
   list(prefix?: string): Promise<FileEntry[]>;
@@ -215,6 +216,30 @@ export class LocalFsStorage implements StorageBackend {
       path: norm,
       etag: hashContent(content),
     };
+  }
+
+  async writeBinary(logicalPath: string, data: Uint8Array): Promise<WriteResult> {
+    const norm = normalizeLogicalPath(logicalPath);
+    const full = this.resolveSafe(norm);
+    await mkdir(path.dirname(full), { recursive: true });
+
+    const tmpName = `.${path.basename(full)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+    const tmpFull = path.join(path.dirname(full), tmpName);
+
+    const handle = await open(tmpFull, "wx", 0o644);
+    try {
+      await handle.writeFile(data);
+      await handle.sync();
+    } catch (err) {
+      await handle.close().catch(() => {});
+      await unlink(tmpFull).catch(() => {});
+      throw err;
+    }
+    await handle.close();
+
+    await rename(tmpFull, full);
+    const etag = `sha256:${createHash("sha256").update(data).digest("hex")}`;
+    return { path: norm, etag };
   }
 
   async append(logicalPath: string, line: string): Promise<void> {

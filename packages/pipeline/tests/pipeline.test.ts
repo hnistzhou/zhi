@@ -13,6 +13,7 @@ import {
   type LlmClient,
   captureHookEvent,
   consolidate,
+  convertPdfXmlToMarkdown,
   forgetItem,
   ingestSource,
   lintStore,
@@ -82,6 +83,105 @@ describe("Unified Ingest & Importers", () => {
         includeRaw: true,
       });
       expect(searchRaw.hits.some((h) => h.id === r3.rawId)).toBe(true);
+    } finally {
+      index.close();
+    }
+  });
+
+  test("preserves Markdown formatting and extracts images into <id>.assets/ for HTML, Markdown, and PDF XML", async () => {
+    const { home, store, index } = await makeFixture();
+    try {
+      const dummyPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      const imgFile = path.join(home, "diagram.png");
+      await writeFile(imgFile, dummyPng);
+
+      // 1. Local HTML with headings, lists, links, code block, and local <img>
+      const htmlPath = path.join(home, "rich.html");
+      await writeFile(
+        htmlPath,
+        `<html><head><title>Rich Guide</title></head><body>
+          <article>
+            <h1>System Overview</h1>
+            <p>See <a href="https://example.com/docs">Official Docs</a> for details.</p>
+            <img src="diagram.png" alt="Architecture Diagram" />
+            <ul><li>Point A</li><li>Point B</li></ul>
+            <pre><code class="language-ts">const x = 1;</code></pre>
+          </article>
+        </body></html>`,
+        "utf8",
+      );
+      const htmlRes = await ingestSource(store, index, {
+        kind: "file",
+        filePath: htmlPath,
+        scope: "space:zhi",
+      });
+      expect(htmlRes.assetsCount).toBe(1);
+      const htmlRawSnap = await store.storage.read(htmlRes.rawPath);
+      expect(htmlRawSnap?.content).toContain("# System Overview");
+      expect(htmlRawSnap?.content).toContain("[Official Docs](https://example.com/docs)");
+      expect(htmlRawSnap?.content).toContain(`![Architecture Diagram](${htmlRes.rawId}.assets/diagram.png)`);
+      expect(htmlRawSnap?.content).toContain("- Point A");
+      expect(htmlRawSnap?.content).toContain("```ts\nconst x = 1;\n```");
+      const htmlAssetPath = `${htmlRes.rawPath.replace(/\.raw\.md$/, ".assets")}/diagram.png`;
+      expect(await store.storage.exists(htmlAssetPath)).toBe(true);
+
+      // 2. Local Markdown with relative image -> copied into <id>.assets/
+      const mdPath = path.join(home, "note.md");
+      await writeFile(mdPath, `# Local Note\n\n![Flow](diagram.png)\n\nKey insight.\n`, "utf8");
+      const mdRes = await ingestSource(store, index, {
+        kind: "file",
+        filePath: mdPath,
+        scope: "space:zhi",
+      });
+      expect(mdRes.assetsCount).toBe(1);
+      const mdRawSnap = await store.storage.read(mdRes.rawPath);
+      expect(mdRawSnap?.content).toContain(`![Flow](${mdRes.rawId}.assets/diagram.png)`);
+      expect(
+        await store.storage.exists(`${mdRes.rawPath.replace(/\.raw\.md$/, ".assets")}/diagram.png`),
+      ).toBe(true);
+
+      // 3. PDF XML conversion: preserves H1/H2, merges wrapped links, strips repeated headers/footers, places images in-place
+      const fakePdfXml = `<?xml version="1.0" encoding="UTF-8"?>
+<pdf2xml>
+<page number="1" height="1000" width="800">
+  <fontspec id="0" size="28" family="Head+Bold" color="#000000"/>
+  <fontspec id="1" size="19" family="Head+Bold" color="#000000"/>
+  <fontspec id="2" size="16" family="Body+Regular" color="#000000"/>
+  <fontspec id="3" size="10" family="Margin+Regular" color="#666666"/>
+  <text top="20" left="30" width="200" height="12" font="3">Repeated Header Title</text>
+  <text top="100" left="80" width="400" height="32" font="0">Agent Architecture 2027</text>
+  <text top="160" left="80" width="500" height="18" font="2">Intro line with <a href="https://example.com/a">wrapped link</a></text>
+  <text top="182" left="80" width="500" height="18" font="2"><a href="https://example.com/a">continued here</a> and body text.</text>
+  <image top="240" left="80" width="600" height="300" src="${imgFile}"/>
+  <image top="240" left="10" width="24" height="24" src="${imgFile}"/>
+  <text top="580" left="80" width="300" height="22" font="1">Key Predictions</text>
+  <text top="620" left="80" width="500" height="18" font="2">1. First bullet item.</text>
+  <text top="960" left="700" width="40" height="12" font="3">1/2</text>
+</page>
+<page number="2" height="1000" width="800">
+  <text top="20" left="30" width="200" height="12" font="3">Repeated Header Title</text>
+  <text top="100" left="80" width="500" height="18" font="2">2. Second bullet item.</text>
+  <text top="960" left="700" width="40" height="12" font="3">2/2</text>
+</page>
+</pdf2xml>`;
+
+      const pdfOut = await convertPdfXmlToMarkdown(fakePdfXml);
+      expect(pdfOut.title).toBe("Agent Architecture 2027");
+      expect(pdfOut.assets.length).toBe(1); // 24x24 tiny icon skipped; 600x300 chart kept
+      expect(pdfOut.body).toContain("# Agent Architecture 2027");
+      expect(pdfOut.body).toContain("## Key Predictions");
+      expect(pdfOut.body).toContain("[wrapped link continued here](https://example.com/a)");
+      expect(pdfOut.body).toContain("![Page 1 Figure 1]({{ASSET:page-01-img-01.png}})");
+      expect(pdfOut.body).not.toContain("Repeated Header Title");
+      expect(pdfOut.body).not.toContain("1/2");
+      expect(pdfOut.body).not.toContain("2/2");
+      // Image appears between intro paragraph and Key Predictions heading
+      expect(pdfOut.body.indexOf("wrapped link continued here")).toBeLessThan(
+        pdfOut.body.indexOf("![Page 1 Figure 1]"),
+      );
+      expect(pdfOut.body.indexOf("![Page 1 Figure 1]")).toBeLessThan(
+        pdfOut.body.indexOf("## Key Predictions"),
+      );
     } finally {
       index.close();
     }
