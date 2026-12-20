@@ -173,6 +173,50 @@ function extractJsonObject(raw: string): string {
   return trimmed;
 }
 
+export const CONSOLIDATION_SESSION_JSON_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["daily_summary", "items"],
+  properties: {
+    daily_summary: {
+      type: "string",
+      description: "Concise bullet-point summary of the day's key work and outcomes.",
+    },
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "title",
+          "content",
+          "scope",
+          "kind",
+          "entities",
+          "supersedes",
+          "sources",
+          "ttl_days",
+          "update_target_id",
+        ],
+        properties: {
+          title: { type: "string" },
+          content: { type: "string" },
+          scope: { type: "string" },
+          kind: {
+            type: "string",
+            enum: ["preference", "interest", "principle", "active", "task"],
+          },
+          entities: { type: "array", items: { type: "string" } },
+          supersedes: { type: "array", items: { type: "string" } },
+          sources: { type: "array", items: { type: "string" } },
+          ttl_days: { type: ["integer", "null"] },
+          update_target_id: { type: "null" },
+        },
+      },
+    },
+  },
+};
+
 export const CONSOLIDATION_JSON_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
@@ -407,9 +451,14 @@ export function createHarnessLlmResolver(
       if (defaultRunners.length === 0) {
         return { mode: "none", reason: "no_default_runners" };
       }
+      const schema =
+        options.schema ??
+        (normalized === "ingest"
+          ? CONSOLIDATION_JSON_SCHEMA
+          : CONSOLIDATION_SESSION_JSON_SCHEMA);
       return {
         mode: "llm",
-        client: createHostCliLlmClient({ ...options, runners: defaultRunners }),
+        client: createHostCliLlmClient({ ...options, schema, runners: defaultRunners }),
         runner: defaultRunners[0]!,
       };
     }
@@ -419,7 +468,11 @@ export function createHarnessLlmResolver(
       if (allowFallback && defaultRunners.length > 0) {
         return {
           mode: "llm",
-          client: createHostCliLlmClient({ ...options, runners: defaultRunners }),
+          client: createHostCliLlmClient({
+            ...options,
+            schema: options.schema ?? CONSOLIDATION_SESSION_JSON_SCHEMA,
+            runners: defaultRunners,
+          }),
           runner: defaultRunners[0]!,
         };
       }
@@ -435,7 +488,11 @@ export function createHarnessLlmResolver(
 
     return {
       mode: "llm",
-      client: createHostCliLlmClient({ ...options, runners: runnerList }),
+      client: createHostCliLlmClient({
+        ...options,
+        schema: options.schema ?? CONSOLIDATION_SESSION_JSON_SCHEMA,
+        runners: runnerList,
+      }),
       runner: assigned,
     };
   };

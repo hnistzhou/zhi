@@ -237,9 +237,12 @@ describe("Consolidation, Provenance Gate, TTL Decay, and Lint", () => {
 
       expect(report.processedInboxFiles).toBe(1);
       expect(report.archivedRawIds.length).toBe(1);
+      // Plan A dual-channel hard gate: automatic session hooks never write directly into wiki/;
+      // any rogue "decision" emitted on a session bucket is deterministically downgraded to working/tasks/.
       expect(report.writtenPaths).toContain(
-        "wiki/spaces/zhi/decisions/chinese-bm25-strategy.md",
+        "working/tasks/zhi-chinese-bm25-strategy.md",
       );
+      expect(report.writtenPaths.some((p) => p.startsWith("wiki/"))).toBe(false);
       expect(report.rejectedUnprovenanced).toBe(1);
       expect(report.retiredExpired).toContain("working/active.md");
 

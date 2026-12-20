@@ -437,7 +437,7 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
     expect(realAfter).toEqual(realBefore);
   }, 30_000);
 
-  test("Case 2B: Update-in-Place via CLI hook Stop -> prepare -> apply expands existing decision without duplicate files", async () => {
+  test("Case 2B: Curated ingest Update-in-Place expands existing wiki decision while automatic session hook is hard-gated to working/tasks/", async () => {
     const realBefore = await snapshotRealStoreState();
     const { cloneHome, decisionPath, decisionId } = await createIsolatedZhiClone();
 
@@ -445,25 +445,31 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
     const beforeFiles = (await readdir(decisionsDir)).sort();
     const beforeContent = await readFile(path.join(cloneHome, decisionPath), "utf8");
 
-    // 1. Capture opencode Stop hook event into isolated clone
-    const hookPayload = JSON.stringify({
-      session_id: "oc-uip-e2e-1",
-      last_assistant_message:
-        "User: 补充一下我们之前定的 Bun 测试规范：所有测试必须用 mkdtemp 隔离临时目录，严禁触碰用户真实 ~/.zhi。\nAssistant: 明白，这是对 Bun 测试规范的补充约束。",
-    });
-    const hookRes = await runCli(
-      ["hook", "Stop", "--harness", "opencode", "--cwd", REPO_ROOT, "--home", cloneHome],
-      { stdin: hookPayload },
+    // 1. Curated user ingest (`zhi ingest`) -> enters the `ingest` wiki-curation bucket
+    const ingestRes = await runCli(
+      [
+        "ingest",
+        "--title",
+        "Bun Test Isolation Addendum",
+        "--scope",
+        "space:zhi",
+        "--text",
+        "补充一下我们之前定的 Bun 测试规范：所有测试必须用 mkdtemp 隔离临时目录，严禁触碰用户真实 ~/.zhi。",
+        "--json",
+        "--home",
+        cloneHome,
+      ],
+      { env: { ZHI_CAPTURE_DISABLED: "1" } },
     );
-    expect(hookRes.code).toBe(0);
+    expect(ingestRes.code).toBe(0);
 
-    // 2. Prepare consolidation bundle -> verify active wiki catalog injects existing decisionId & title
+    // 2. Prepare `ingest` consolidation bundle -> active wiki catalog injects existing decisionId & title
     const prepRes = await runCli(
       [
         "consolidate",
         "--prepare",
         "--harness",
-        "opencode",
+        "ingest",
         "--json",
         "--home",
         cloneHome,
@@ -502,7 +508,7 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
         "consolidate",
         "--apply",
         "--harness",
-        "opencode",
+        "ingest",
         "--json",
         "--home",
         cloneHome,
@@ -528,6 +534,52 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
     expect(afterContent).toContain("## Update (");
     expect(afterContent).toContain("mkdtemp");
     expect(afterContent).toContain(parseMarkdownDocument(beforeContent).body.trim());
+
+    // 4. Verify automatic session hook (`opencode`) is hard-gated from touching wiki/
+    const hookRes = await runCli(
+      ["hook", "Stop", "--harness", "opencode", "--cwd", REPO_ROOT, "--home", cloneHome],
+      {
+        stdin: JSON.stringify({
+          session_id: "oc-session-gate-1",
+          last_assistant_message: "User: 统计一下仓库代码行数\n\nAssistant: 共 10000 行代码。",
+        }),
+      },
+    );
+    expect(hookRes.code).toBe(0);
+    const sessionPrep = await runCli(
+      ["consolidate", "--prepare", "--harness", "opencode", "--json", "--home", cloneHome],
+      { env: { ZHI_CAPTURE_DISABLED: "1" } },
+    );
+    expect(sessionPrep.code).toBe(0);
+    const sessionBundle = JSON.parse(sessionPrep.stdout) as { rawIds: string[]; userPrompt: string };
+    expect(sessionBundle.userPrompt).not.toContain(decisionId);
+
+    const rogueSessionApply = await runCli(
+      ["consolidate", "--apply", "--harness", "opencode", "--json", "--home", cloneHome],
+      {
+        stdin: JSON.stringify({
+          daily_summary: "- 统计仓库代码行数。",
+          items: [
+            {
+              title: "仓库代码行数统计口径",
+              content: "共 10000 行代码。",
+              scope: "space:zhi",
+              kind: "playbook",
+              entities: ["loc"],
+              supersedes: [],
+              sources: [`raw:${sessionBundle.rawIds[0]}`],
+              ttl_days: null,
+              update_target_id: decisionId,
+            },
+          ],
+        }),
+        env: { ZHI_CAPTURE_DISABLED: "1" },
+      },
+    );
+    expect(rogueSessionApply.code).toBe(0);
+    const sessionReport = JSON.parse(rogueSessionApply.stdout) as { writtenPaths: string[] };
+    expect(sessionReport.writtenPaths.some((p) => p.startsWith("wiki/"))).toBe(false);
+    expect(sessionReport.writtenPaths.some((p) => p.startsWith("working/tasks/"))).toBe(true);
 
     // Verify real ~/.zhi was 100% untouched
     const realAfter = await snapshotRealStoreState();

@@ -26,6 +26,7 @@ import {
 } from "./candidates.ts";
 import {
   CONSOLIDATION_JSON_SCHEMA,
+  CONSOLIDATION_SESSION_JSON_SCHEMA,
   type HarnessLlmResolver,
 } from "./host-runner.ts";
 import { ingestSource } from "./importers.ts";
@@ -857,21 +858,45 @@ const MAX_WIKI_WRITES_PER_RUN = 15;
 const MAX_AUTO_PROMOTIONS_PER_RUN = 3;
 const LOG_ROTATION_LINE_LIMIT = 300;
 
-const CONSOLIDATE_SYSTEM_PROMPT = `You are Zhi's knowledge consolidation engine.
-Given raw user sessions or ingested documents (each with a raw:<id> identifier), extract ONLY durable, private, high-signal knowledge worth remembering, plus a brief daily summary of work completed.
+const CONSOLIDATE_INGEST_SYSTEM_PROMPT = `You are Zhi's LLM-Wiki curation engine for user-ingested documents and articles.
+Given curated raw sources (each with a raw:<id> identifier), extract durable, structured wiki knowledge plus a brief summary.
 
 Rules:
 1. Reject generic world knowledge, temporary noise, unconfirmed guesses, or unexecuted proposals.
 2. Every extracted item MUST include at least one valid "raw:<id>" from the provided input in "sources". Never invent sources.
 3. Choose the right kind:
-   - "preference" / "interest" / "principle": durable cross-project personal habits or preferences (scope: "personal")
+   - "concept" / "decision" / "playbook": durable curated wiki knowledge (concepts explain what; decisions explain why; playbooks explain how-to / pitfalls)
+   - "preference" / "interest" / "principle": durable cross-project personal habits or principles (scope: "personal")
    - "active": short-term ongoing focus (include ttl_days, e.g. 14)
    - "task": completed key task retrospective
-   - "concept" / "decision" / "playbook": durable wiki knowledge (decisions explain why; playbooks explain how-to / pitfalls)
 4. Prefer updating an existing active wiki page instead of creating duplicate fragments: if an item expands an existing page listed in the active wiki catalog, set "update_target_id" to that page's ID; otherwise set "update_target_id": null.
 5. If a new decision or fact contradicts an existing active item ID provided in context, put the old ID in "supersedes" (and set "update_target_id": null).
 
 Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days", "update_target_id" }]}.`;
+
+const CONSOLIDATE_SESSION_SYSTEM_PROMPT = `You are Zhi's episodic memory consolidation engine for automatic daily agent sessions.
+Given raw session transcripts (each with a raw:<id> identifier), distill ONLY durable personal preferences/principles, short-term active focus, and key task retrospectives (for A-tier startup context and B-tier pre-recall), plus a brief daily summary.
+
+Rules:
+1. Daily session history MUST NOT be written into the curated LLM-Wiki (wiki/). Do NOT output "concept", "decision", or "playbook", and ALWAYS set "update_target_id": null and "supersedes": [].
+2. Reject generic world knowledge, temporary noise, unconfirmed guesses, or unexecuted proposals.
+3. Every extracted item MUST include at least one valid "raw:<id>" from the provided input in "sources". Never invent sources.
+4. Choose ONLY from these allowed kinds:
+   - "preference" / "interest" / "principle": durable cross-project personal habits or preferences (scope: "personal")
+   - "active": short-term ongoing focus (include ttl_days, e.g. 14)
+   - "task": completed key task retrospective, technical findings, or conclusions stored in working/tasks/ for B-tier pre-recall and C-tier search
+
+Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days", "update_target_id" }]}.`;
+
+const WIKI_CURATED_KINDS = new Set<DocumentKind>([
+  "concept",
+  "decision",
+  "playbook",
+]);
+
+function isWikiCurationBucket(harness: string): boolean {
+  return harness.trim().toLowerCase() === "ingest";
+}
 
 interface BucketMaterialized {
   inboxPaths: string[];
@@ -1081,11 +1106,13 @@ async function findWikiDocById(
 async function buildConsolidationUserPrompt(
   store: ZhiStore,
   rawSummariesForPrompt: string[],
+  options?: { includeWikiCatalog?: boolean | undefined },
 ): Promise<{ userPrompt: string; existingCandidatesCount: number }> {
+  const includeWikiCatalog = options?.includeWikiCatalog ?? false;
   const [config, existingCandidates, wikiCatalog, wikiEntries] = await Promise.all([
     store.getConfig(),
     loadProfileCandidates(store),
-    listActiveWikiCatalog(store),
+    includeWikiCatalog ? listActiveWikiCatalog(store) : Promise.resolve([]),
     store.storage.list("wiki/spaces"),
   ]);
 
@@ -1147,6 +1174,7 @@ async function applyExtractedPayload(
     validRawSet: Set<string>;
     rawToSessionKey: Map<string, string>;
     promoteCount: number;
+    allowWikiWrites: boolean;
     embedder?: EmbeddingProvider | undefined;
     now: Date;
   },
@@ -1305,9 +1333,24 @@ async function applyExtractedPayload(
       continue;
     }
 
+    // Programmatic dual-channel hard gate (Plan A): automatic session consolidation MUST NEVER
+    // create, update, or supersede curated wiki/ pages. Any rogue concept/decision/playbook
+    // emitted by an LLM on a session bucket is deterministically downgraded to working/tasks/
+    // so it stays searchable in B-tier pre-recall and C-tier search without polluting wiki/.
+    const effectiveKind: DocumentKind =
+      !context.allowWikiWrites && WIKI_CURATED_KINDS.has(item.kind)
+        ? "task"
+        : item.kind;
+    const effectiveUpdateTargetId = context.allowWikiWrites
+      ? item.update_target_id
+      : null;
+    const effectiveSupersedes = context.allowWikiWrites
+      ? (item.supersedes ?? [])
+      : [];
+
     // Update-in-Place: expand existing active wiki page instead of spawning duplicate fragments (L3-004)
-    if (item.update_target_id && (!item.supersedes || item.supersedes.length === 0)) {
-      const existingHit = await findWikiDocById(store, item.update_target_id);
+    if (effectiveUpdateTargetId && effectiveSupersedes.length === 0) {
+      const existingHit = await findWikiDocById(store, effectiveUpdateTargetId);
       if (existingHit) {
         const mergedDoc: ZhiDocument = {
           frontmatter: {
@@ -1350,7 +1393,7 @@ async function applyExtractedPayload(
 
     const safeScope = normalizeExtractedScope(item.scope, "personal");
     const slug = slugify(item.title);
-    const target = targetPathForDoc(safeScope, item.kind, slug, nowIso);
+    const target = targetPathForDoc(safeScope, effectiveKind, slug, nowIso);
     const newId = generateUlid(now.getTime());
 
     const doc: ZhiDocument = {
@@ -1358,11 +1401,11 @@ async function applyExtractedPayload(
         id: newId,
         uri: target.uri,
         scope: safeScope,
-        kind: item.kind,
+        kind: effectiveKind,
         status: "active",
         pinned: false,
-        ttl_days: item.ttl_days ?? (item.kind === "active" ? 14 : null),
-        supersedes: item.supersedes ?? [],
+        ttl_days: item.ttl_days ?? (effectiveKind === "active" ? 14 : null),
+        supersedes: effectiveSupersedes,
         superseded_by: null,
         sources: verifiedSources,
         entities: item.entities ?? [],
@@ -1383,11 +1426,11 @@ async function applyExtractedPayload(
       if (res.outcome === "written") {
         wikiWriteCount++;
         writtenPaths.push(res.path);
-        if (item.supersedes && item.supersedes.length > 0) {
+        if (effectiveSupersedes.length > 0) {
           await markSuperseded(
             store,
             index,
-            item.supersedes,
+            effectiveSupersedes,
             newId,
             nowIso,
             context.embedder,
@@ -1442,6 +1485,14 @@ export async function prepareConsolidation(
     }
   }
 
+  const allowWikiWrites = isWikiCurationBucket(targetHarness);
+  const systemPrompt = allowWikiWrites
+    ? CONSOLIDATE_INGEST_SYSTEM_PROMPT
+    : CONSOLIDATE_SESSION_SYSTEM_PROMPT;
+  const jsonSchema = allowWikiWrites
+    ? CONSOLIDATION_JSON_SCHEMA
+    : CONSOLIDATION_SESSION_JSON_SCHEMA;
+
   if (matched.length === 0) {
     return {
       harness: targetHarness,
@@ -1450,9 +1501,9 @@ export async function prepareConsolidation(
       rawIds: [],
       rawToSessionKey: {},
       existingCandidatesCount: 0,
-      systemPrompt: CONSOLIDATE_SYSTEM_PROMPT,
+      systemPrompt,
       userPrompt: "",
-      jsonSchema: CONSOLIDATION_JSON_SCHEMA,
+      jsonSchema,
       preparedAt: now.toISOString(),
     };
   }
@@ -1466,7 +1517,9 @@ export async function prepareConsolidation(
     now,
   });
   const { userPrompt, existingCandidatesCount } =
-    await buildConsolidationUserPrompt(store, materialized.rawSummariesForPrompt);
+    await buildConsolidationUserPrompt(store, materialized.rawSummariesForPrompt, {
+      includeWikiCatalog: allowWikiWrites,
+    });
 
   const rawToSessionObj: Record<string, string> = {};
   for (const [k, v] of materialized.rawToSessionKey.entries()) {
@@ -1480,9 +1533,9 @@ export async function prepareConsolidation(
     rawIds: materialized.archivedRawIds,
     rawToSessionKey: rawToSessionObj,
     existingCandidatesCount,
-    systemPrompt: CONSOLIDATE_SYSTEM_PROMPT,
+    systemPrompt,
     userPrompt,
-    jsonSchema: CONSOLIDATION_JSON_SCHEMA,
+    jsonSchema,
     preparedAt: now.toISOString(),
   };
 
@@ -1586,6 +1639,7 @@ export async function applyConsolidation(
       validRawSet,
       rawToSessionKey,
       promoteCount: config.loop.preference_auto_promote_count,
+      allowWikiWrites: isWikiCurationBucket(targetHarness),
       embedder: options.embedder,
       now,
     });
@@ -1740,6 +1794,10 @@ export async function consolidate(
       }
 
       if (resolution.mode === "llm") {
+        const allowWikiWrites = isWikiCurationBucket(bucketHarness);
+        const bucketSystemPrompt = allowWikiWrites
+          ? CONSOLIDATE_INGEST_SYSTEM_PROMPT
+          : CONSOLIDATE_SESSION_SYSTEM_PROMPT;
         const batches = splitIntoPromptBatches(bucketFiles);
         let bucketSucceededAny = false;
         try {
@@ -1759,16 +1817,18 @@ export async function consolidate(
             const { userPrompt } = await buildConsolidationUserPrompt(
               store,
               materialized.rawSummariesForPrompt,
+              { includeWikiCatalog: allowWikiWrites },
             );
             const payload =
               await resolution.client.completeJson<ConsolidationExtractionPayload>(
-                CONSOLIDATE_SYSTEM_PROMPT,
+                bucketSystemPrompt,
                 userPrompt,
               );
             const applied = await applyExtractedPayload(store, index, payload, {
               validRawSet: materialized.validRawSet,
               rawToSessionKey: materialized.rawToSessionKey,
               promoteCount: config.loop.preference_auto_promote_count,
+              allowWikiWrites,
               embedder: options?.embedder,
               now,
             });

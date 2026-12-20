@@ -11,6 +11,7 @@ import {
   captureHookEvent,
   consolidate,
   generateDashboard,
+  ingestSource,
   lintStore,
   refreshWikiIndexes,
   rememberItem,
@@ -161,7 +162,7 @@ describe("L3-004: Hot/Cold Lifecycle, Update-in-Place, Orphan Retirement & Dashb
     }
   });
 
-  test("consolidate supports Update-in-Place via update_target_id and respects Human-Wins conflict guard", async () => {
+  test("consolidate supports Update-in-Place via update_target_id for curated ingests and hard-blocks automatic sessions from mutating wiki/", async () => {
     const { store, index } = await makeFixture();
     try {
       const now = new Date("2026-12-19T23:00:00Z");
@@ -179,13 +180,18 @@ describe("L3-004: Hot/Cold Lifecycle, Update-in-Place, Orphan Retirement & Dashb
         { now: new Date("2026-12-18T10:00:00Z") },
       );
 
-      await captureHookEvent(store, {
-        harness: "codex",
-        event: "Stop",
-        sessionId: "u1",
-        scope: "space:zhi",
-        text: "Also set busy_timeout when multiple processes write SQLite.",
-      });
+      // 1. Curated user ingest (`ingest` bucket) -> gets wiki catalog + Update-in-Place
+      await ingestSource(
+        store,
+        index,
+        {
+          kind: "text",
+          title: "SQLite Concurrency Guide",
+          content: "Also set busy_timeout when multiple processes write SQLite.",
+          scope: "space:zhi",
+        },
+        { queueForConsolidation: true, now },
+      );
 
       let sawCatalogInPrompt = false;
       const mockLlm: LlmClient = {
@@ -224,18 +230,22 @@ describe("L3-004: Hot/Cold Lifecycle, Update-in-Place, Orphan Retirement & Dashb
       expect(afterUpdate?.content).toContain("Enable WAL mode");
       expect(afterUpdate?.content).toContain("Also configure busy_timeout");
 
-      // Now human manually edits that file -> next Update-in-Place goes to staging/conflicts/
+      // 2. Human manually edits that wiki page -> next curated ingest Update-in-Place goes to staging/conflicts/
       await store.storage.write(
         seeded.path,
         `${afterUpdate!.content}\n\nHuman handwritten note.`,
       );
-      await captureHookEvent(store, {
-        harness: "codex",
-        event: "Stop",
-        sessionId: "u2",
-        scope: "space:zhi",
-        text: "Another SQLite concurrency detail.",
-      });
+      await ingestSource(
+        store,
+        index,
+        {
+          kind: "text",
+          title: "SQLite Concurrency Guide Part 2",
+          content: "Another SQLite concurrency detail.",
+          scope: "space:zhi",
+        },
+        { queueForConsolidation: true, now: new Date("2026-12-20T10:00:00Z") },
+      );
 
       const rep2 = await consolidate(store, index, {
         mode: "daily",
@@ -245,6 +255,27 @@ describe("L3-004: Hot/Cold Lifecycle, Update-in-Place, Orphan Retirement & Dashb
       expect(rep2.conflictPaths.length).toBe(1);
       const humanPreserved = await store.storage.read(seeded.path);
       expect(humanPreserved?.content).toContain("Human handwritten note.");
+
+      // 3. Plan A hard gate: automatic daily session (`codex`) attempting to emit playbook + update_target_id
+      // MUST NOT touch wiki/, MUST NOT create conflicts, and cleanly downgrades to working/tasks/.
+      sawCatalogInPrompt = false;
+      await captureHookEvent(store, {
+        harness: "codex",
+        event: "Stop",
+        sessionId: "session-hard-gate",
+        scope: "space:zhi",
+        text: "Today we inspected SQLite busy_timeout during a routine debugging task.",
+      });
+
+      const rep3 = await consolidate(store, index, {
+        mode: "daily",
+        llm: mockLlm,
+        now: new Date("2026-12-21T23:00:00Z"),
+      });
+      expect(sawCatalogInPrompt).toBe(false);
+      expect(rep3.conflictPaths).toEqual([]);
+      expect(rep3.writtenPaths.some((p) => p.startsWith("wiki/"))).toBe(false);
+      expect(rep3.writtenPaths.some((p) => p.startsWith("working/tasks/"))).toBe(true);
     } finally {
       index.close();
     }
