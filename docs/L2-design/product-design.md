@@ -119,10 +119,9 @@
   1. `zhi-remember`：记结论（偏好入 `profile/`，显式总结直接写 `wiki/`）；
   2. `zhi-ingest`：收外部资料（URL/PDF/MD 存 `raw/` 并立即策展进 `wiki/`）；
   3. `zhi-search`：全量混合检索与顺链深入阅读；
-  4. `zhi-review`：全景只读盘点 + 人工决策入口（合并原 `status` / `consolidate` / `garden`）：先只读展示统计、`doctor` 体检、具体待沉淀会话预览、冲突差异、重复页与近期任务，**不直接动手修改，末尾列出选项由用户决策后再执行**（也支持暂停/恢复捕获）。
-- **人工 Review vs 晚间定时自动合并**：
-  - 手动 `/zhi-review`：默认先看具体清单、由人拍板后再操作；
-  - 晚间定时任务（`launchd` 23:00 / 宿主内定时任务）：相当于机器代用户自动完成常规合并与沉淀（会话沉淀、双阶偏好晋升、TTL 清理与孤立冷页软退休），**但 `staging/conflicts/` 中的人工编辑冲突永远保留由人决策**，绝不自动覆盖。
+  4. `zhi-review`：自动合并无冲突项 + 仅对冲突/异常请人决策（合并原 `status` / `consolidate` / `garden`）：先自动沉淀无冲突会话到 `working/` 与 `profile/` 并给精炼摘要，**仅当存在人工编辑冲突（`staging/conflicts/`）、疑似重复页或待退休冷页时停下来请用户决策**，底部附 1 行精简库状态（也支持暂停/恢复捕获）。
+- **手动 `/zhi-review` 与晚间定时任务规则统一**：
+  - 两者都自动合并无冲突项，且**永远把 `staging/conflicts/` 人工编辑冲突保留给人类在 `/zhi-review` 中拍板**，绝不自动覆盖。
 - **领域空间**：除自动识别 Git 仓库空间 `space:<repo>` 外，支持在 `config.yaml` 声明稳定非代码领域空间（如 `space:ai-engineering`、`space:product-design`），避免非代码知识堆积到 `general/`。
 
 ---
