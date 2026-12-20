@@ -2409,7 +2409,7 @@ export async function lintStore(
         severity: "warn",
         code: "duplicate_candidate",
         path: pair.docA.path,
-        detail: `High similarity (${pair.similarity}) with ${pair.docB.path} ("${pair.docB.title}"); consider merging via /zhi-garden`,
+        detail: `High similarity (${pair.similarity}) with ${pair.docB.path} ("${pair.docB.title}"); consider merging via /zhi-review`,
       });
     }
   }

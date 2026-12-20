@@ -110,12 +110,18 @@
 ### 6.2 C 档四层软淘汰闭环（不删物理原文件）
 1. **强时效到期淘汰**：带 `ttl_days` 的条目（如 `active`）到期自动标 `status: retired`，立刻退出默认检索。
 2. **演进替代淘汰**：新结论推翻旧结论时建立 `supersedes`，旧页标 `status: superseded`，立刻退出默认检索。
-3. **源头防碎片 + 周期合并**：巩固提取时注入同空间已有页面清单，**优先更新已有页面（Update-in-Place）而非新建碎片页**；巡检用向量相似度（`cosine > 0.88`）识别疑似重复页对，经 `/zhi-garden` 合并后旧碎片标 `superseded`。
+3. **源头防碎片 + 周期合并**：主动摄入巩固时注入同空间已有页面清单，**优先更新已有页面（Update-in-Place）而非新建碎片页**；巡检用向量相似度（`cosine > 0.88`）识别疑似重复页对，经 `/zhi-review` 合并后旧碎片标 `superseded`。
 4. **长期孤立冷页软退休**：对 `pinned: false`、超过 **365 天** 0 召回且无其他活跃页 `[[双链]]` 指向的孤立页面，自动标 `status: retired` 退出默认检索（物理文件保留，`include_history: true` 随时可查）。
 
-### 6.3 零 GUI 发现与低摩擦维护入口
+### 6.3 零 GUI 发现与统一 5 Skill 交互入口
 - **自动知识驾驶舱（`wiki/_dashboard.md`）**：纯 Markdown 派生视图（Obsidian / 编辑器直接打开，顺 `[[双链]]` 跳转），一页聚合：待处理冲突、疑似重复页对、最近 7 天新增/更新、高频核心资产、即将软退休冷页。
-- **维护节奏**：平时 0 维护；发现单条错误即时口头纠偏或手改 `.md`；每 1–2 周看一眼 `_dashboard.md` 或执行一次 `/zhi-garden` 批量处理红灯项。
+- **三端统一 5 Skill**（DSH 为 `zhi-*`，Antigravity / Codex 插件内短名）：
+  1. `zhi-remember`：记结论（偏好入 `profile/`，显式总结直接写 `wiki/`）；
+  2. `zhi-ingest`：收外部资料（URL/PDF/MD 存 `raw/` 并立即策展进 `wiki/`）；
+  3. `zhi-search`：全量混合检索与顺链深入阅读；
+  4. `zhi-review`：整理与拍板（消化积压会话进 `working/` 与 `profile/` + 驾驶舱冲突/重复/任务升格/老化页决策）；
+  5. `zhi-status`：只读体检与开关（统计、`doctor`、红灯摘要、召回审计、暂停/恢复捕获）。
+- **维护节奏**：平时 0 维护；发现单条错误即时口头纠偏或手改 `.md`；每 1–2 周看一眼 `_dashboard.md` 或执行一次 `/zhi-review` 批量处理红灯项。
 - **领域空间**：除自动识别 Git 仓库空间 `space:<repo>` 外，支持在 `config.yaml` 声明稳定非代码领域空间（如 `space:ai-engineering`、`space:product-design`），避免非代码知识堆积到 `general/`。
 
 ---

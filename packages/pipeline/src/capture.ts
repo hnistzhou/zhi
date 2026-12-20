@@ -27,7 +27,7 @@ const SAFETY_HEAD_CHARS = 40_000;
 const SAFETY_TAIL_CHARS = 159_000;
 
 const MAINTENANCE_SLASH_RE =
-  /^(?:User:\s*)?`?\/zhi-(?:garden|consolidate|status|doctor|pause|resume)\b/i;
+  /^(?:User:\s*)?`?\/zhi[-:](?:review|status|garden|consolidate|doctor|pause|resume)\b/i;
 
 const TRIVIAL_SHELL_CMD_RE =
   /^(?:git\s+(?:pull|push|status|fetch|diff|log|branch|checkout|switch|stash)(?:\s+\S+)*|ls(?:\s+[-\w./]+)*|pwd|clear|cd(?:\s+\S+)?)$/i;
@@ -69,7 +69,7 @@ function classifySkippedTurn(trimmed: string, role?: string): string | null {
 
   if (
     MAINTENANCE_SLASH_RE.test(firstUserLine) ||
-    /(?:运行|执行|跑|查看)\s*`?\/zhi-(?:garden|consolidate|status)\b/i.test(firstUserLine)
+    /(?:运行|执行|跑|查看)\s*`?\/zhi[-:](?:review|status|garden|consolidate)\b/i.test(firstUserLine)
   ) {
     return "maintenance_meta_turn";
   }

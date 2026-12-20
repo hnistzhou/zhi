@@ -373,21 +373,27 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
     expect(realAfter).toEqual(realBefore);
   }, 30_000);
 
-  test("Case 2A: /zhi-garden skill & real MCP dashboard conflict inspection (non-destructive on isolated clone)", async () => {
+  test("Case 2A: unified 5 skills (/zhi-review & /zhi-ingest) & real MCP dashboard conflict inspection (non-destructive on isolated clone)", async () => {
     const realBefore = await snapshotRealStoreState();
     const { cloneHome } = await createIsolatedZhiClone();
 
-    // Verify garden skills are shipped for Antigravity, Codex, AND DSH (native ctx.skills provider)
-    const agySkill = await readFile(
-      path.join(REPO_ROOT, "adapters/antigravity/skills/garden/SKILL.md"),
+    // Verify unified 5 skills are shipped for Antigravity, Codex, AND DSH (native ctx.skills provider)
+    const agyReview = await readFile(
+      path.join(REPO_ROOT, "adapters/antigravity/skills/review/SKILL.md"),
       "utf8",
     );
-    const codexSkill = await readFile(
-      path.join(REPO_ROOT, "adapters/codex/skills/garden/SKILL.md"),
+    const codexReview = await readFile(
+      path.join(REPO_ROOT, "adapters/codex/skills/review/SKILL.md"),
       "utf8",
     );
-    expect(agySkill).toContain('action: "dashboard"');
-    expect(codexSkill).toContain('action: "dashboard"');
+    const agyIngest = await readFile(
+      path.join(REPO_ROOT, "adapters/antigravity/skills/ingest/SKILL.md"),
+      "utf8",
+    );
+    expect(agyReview).toContain('action: "dashboard"');
+    expect(agyReview).toContain('action: "consolidate_prepare"');
+    expect(codexReview).toContain('action: "dashboard"');
+    expect(agyIngest).toContain('harness: "ingest"');
 
     const dshMod = await import(path.join(REPO_ROOT, "adapters/dsh/src/index.mjs"));
     const dshProviders: Array<{ list: (opts?: Record<string, unknown>) => Promise<Array<{ name: string; path: string }>>; get: (c: { name: string; path: string }) => Promise<{ name: string; content: string } | undefined> }> = [];
@@ -412,12 +418,21 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
     dshMod.apply(strictCordisCtx, { home: cloneHome, repoRoot: REPO_ROOT });
     expect(dshProviders.length).toBe(1);
     const dshSkills = await dshProviders[0]!.list({});
-    const dshGarden = dshSkills.find((s) => s.name === "zhi-garden");
-    const dshConsolidate = dshSkills.find((s) => s.name === "zhi-consolidate");
-    expect(dshGarden).toBeDefined();
-    expect(dshConsolidate).toBeDefined();
-    const dshGardenBody = await dshProviders[0]!.get(dshGarden!);
-    expect(dshGardenBody?.content).toContain('action: "dashboard"');
+    const dshSkillNames = dshSkills.map((s) => s.name).sort();
+    expect(dshSkillNames).toEqual([
+      "zhi-ingest",
+      "zhi-remember",
+      "zhi-review",
+      "zhi-search",
+      "zhi-status",
+    ]);
+    const dshReview = dshSkills.find((s) => s.name === "zhi-review")!;
+    const dshIngest = dshSkills.find((s) => s.name === "zhi-ingest")!;
+    const dshReviewBody = await dshProviders[0]!.get(dshReview);
+    const dshIngestBody = await dshProviders[0]!.get(dshIngest);
+    expect(dshReviewBody?.content).toContain('action: "dashboard"');
+    expect(dshReviewBody?.content).toContain('action: "consolidate_prepare"');
+    expect(dshIngestBody?.content).toContain('harness: "ingest"');
 
     // Run real stdio MCP server against isolated clone to execute zhi_status(action="dashboard")
     const responses = await runMcpRequests(cloneHome, [

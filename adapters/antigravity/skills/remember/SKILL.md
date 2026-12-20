@@ -1,14 +1,18 @@
 ---
 name: remember
-description: Save a confirmed preference, active focus, project decision, playbook, or insight into zhi.
+description: Save a confirmed personal preference/principle to profile/, or explicitly distill a completed task, decision, concept, or playbook directly into zhi's curated LLM-Wiki.
 ---
 
-# Remember in Zhi
+# Zhi Remember
 
-Call `zhi_remember` with:
-- `title`: short, descriptive title
-- `content`: concise, concrete statement of the fact, decision, or playbook
-- `kind`: one of `preference`, `interest`, `principle`, `active`, `daily`, `task`, `concept`, `decision`, `playbook`
-- `supersedes`: optional array of older IDs replaced by this entry
+Use when the user asks to remember a preference/principle, finalize an architectural decision, or summarize the current task/discussion directly into `wiki/`.
 
-Never store unconfirmed guesses or unexecuted proposals as active facts.
+## Procedure
+
+1. Identify the right `kind` and `scope`:
+   - `preference`, `interest`, `principle`: cross-project personal rules (`scope: "personal"`, writes to `profile/`).
+   - `active`: short-term ongoing focus (`working/active.md`).
+   - `concept`, `decision`, `playbook`: curated LLM-Wiki page (`scope: "space:<slug>"` or `"personal"`).
+2. If updating or replacing an older decision/page, call `zhi_search` first to get its ULID and pass it in `supersedes` when appropriate.
+3. Call `zhi_remember` with a concise `title`, structured Markdown `content`, `kind`, and `scope`.
+4. Confirm in 1 line where the entry was written (path and ID).

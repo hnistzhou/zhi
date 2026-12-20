@@ -26,7 +26,7 @@
 | **`codex`** | `codex-exec`（`codex exec --ephemeral --sandbox read-only --skip-git-repo-check --ignore-user-config --output-schema <tmp> -`） | 只处理 Codex 会话；若 Codex 无额度/超时，仅保留 `codex` inbox 供重试，记入 `failedHarnesses.codex` |
 | **`opencode`** | `opencode-run`（`opencode run --archived --format json <prompt>`） | 只处理 OpenCode 会话，解析 NDJSON `type=text` 事件 |
 | **`dsh`** | `in-host`（默认与 Antigravity 一致，避免依赖 `opencode` 或额外配 `headless` profile 凭证；高级用户可在 `config.yaml` 显式改为 `dsh-headless` 或 `opencode-run`） | `launchd` 保留队列不外发；下次在 DSH `Standard` 模式新开会话时注入 1 行提醒，由 DSH 内置模型完成沉淀 |
-| **`antigravity`** | `in-host`（无独立无头问答 CLI） | `launchd` 保留队列不外发；下次打开 Antigravity 时注入 1 行提醒，由用户执行 `/zhi-consolidate` 或配 Antigravity 定时任务 |
+| **`antigravity`** | `in-host`（无独立无头问答 CLI） | `launchd` 保留队列不外发；下次打开 Antigravity 时注入 1 行提醒，由用户执行 `/zhi-review` 或配 Antigravity 定时任务 |
 | **`ingest`**（手动 `zhi ingest` 的外部文档，无宿主归属） | `runners` 列表（默认 `["codex-exec", "opencode-run", "dsh-headless"]` 按本机可用顺序探测） | 仅处理无归属外部文档，**默认禁止**代跑其他宿主的原始对话（除非显式设 `allow_cross_provider_fallback: true`） |
 
 > **跨宿主合并全部留在本地纯代码层**：各宿主只输出结构化 JSON 提案；跨会话偏好候选合并与双阶晋升（`Intl.Segmenter` 分词相似度 `>= 0.4` + 跨 ≥2 个独立会话）、`working/daily/` 拼接、冲突守卫与 SQLite/`bge-m3` 索引更新全部在本地确定性完成。
@@ -56,7 +56,7 @@
 2. **只录人机可见正文**：
    - DSH 仅提取 `part.type === "text"`（丢弃 `reasoning` 思维链），每回合只保留用户输入与最后一条非空 `Assistant` 最终回复；
    - Codex / Antigravity 仅挂会话终结类 Hook（`Stop` / `PreCompact` / `SessionEnd`），不捕获 `PostToolUse` 原始工具输出，`captureHookEvent` 默认跳过 `role === "tool"`。
-3. **元操作与纯命令噪音过滤**：跳过 `/zhi-garden`、`/zhi-consolidate`、`/zhi-status`、`zhi_status` 维护回合及纯机械单行命令（如 `git pull`、`ls`），同时绝不按短字数一刀切误杀单句偏好。
+3. **元操作与纯命令噪音过滤**：跳过 `/zhi-review`、`/zhi-status`（及兼容旧名 `/zhi-garden`、`/zhi-consolidate`）、`zhi_status` 维护回合及纯机械单行命令（如 `git pull`、`ls`），同时绝不按短字数一刀切误杀单句偏好。
 4. **存盘零常规截断 + 提取大窗口分批**：
    - `staging/inbox/` 与 `raw/` 完整保留常规长对话正文（仅设 200,000 字符极端防爆熔断，超限时头尾保留）；
    - 巩固提取层单会话上限 40,000 字符（超限时头尾保留），按 60,000 字符/批自动分批送审；非 Git 通用容器目录（`$HOME`、`Desktop`、`workspace` 等）归为 `personal`，并在提取 Prompt 中注入已有空间清单辅助准确归类。
@@ -77,7 +77,7 @@
 | :--- | :--- | :--- | :--- |
 | **1. 会话轻捕获** | 宿主 `Stop` / `PreCompact` / `SessionEnd` / `turn/end` Hook | 非阻塞写入 `staging/inbox/<harness>-<session>.jsonl` | **否**（0 延迟） |
 | **2. 每日定时巩固** | macOS `launchd` 每天 **23:00**（睡眠唤醒自动补跑）；或手动 `zhi consolidate --daily [--harness <name>]` | 按来源分桶执行无头巩固，跳过 `in-host` 桶并记 `deferredHarnesses`；更新 `working/daily/`、`working/active.md`、`wiki/`、偏好候选池与增量索引 | **仅对有新数据的无头桶调用** |
-| **3. 每周深度维护** | macOS `launchd` 每周日 **23:30**；或手动 `zhi consolidate --weekly` | 清理过期 TTL 条目、淘汰超 30 天单次候选、将超 365 天 0 召回且无入链的孤立冷页软标为 `retired`、检测高相似度重复候选对、刷新 `wiki/_dashboard.md`、轮转超 300 行的 `wiki/log.md` 至 `wiki/logs/log-YYYY-MM.md` | **否**（纯本地确定性规则；深度合并通过宿主内 `/zhi-garden` 按需执行） |
+| **3. 每周深度维护** | macOS `launchd` 每周日 **23:30**；或手动 `zhi consolidate --weekly` | 清理过期 TTL 条目、淘汰超 30 天单次候选、将超 365 天 0 召回且无入链的孤立冷页软标为 `retired`、检测高相似度重复候选对、刷新 `wiki/_dashboard.md`、轮转超 300 行的 `wiki/log.md` 至 `wiki/logs/log-YYYY-MM.md` | **否**（纯本地确定性规则；深度合并通过宿主内 `/zhi-review` 按需执行） |
 
 ### `launchd` 环境与管理
 - **代理继承**：macOS `launchd` 默认不继承系统代理，`HostCliLlmRunner` 在无代理环境变量时自动通过 `scutil --proxy` 读取系统 HTTP/HTTPS 代理并注入子进程。

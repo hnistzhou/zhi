@@ -184,7 +184,7 @@ export async function assembleStartupContext(
 
       if (isInHost || isStaleBacklog) {
         pendingConsolidationCount = pending.count;
-        const noticeBody = `You have ${pending.count} unconsolidated ${harnessKey} session(s) pending. At the start of your reply, briefly remind the user (1 sentence) that they can consolidate now in this session or set a recurring task in ${harnessKey}. When the user asks to consolidate, call \`zhi_status\` with \`action="consolidate_prepare"\` and \`harness="${harnessKey}"\`, extract strictly valid JSON matching \`jsonSchema\` using only real \`raw:<id>\` sources, then call \`zhi_status\` with \`action="consolidate_apply"\`, \`harness="${harnessKey}"\`, and \`payload_json\`.`;
+        const noticeBody = `You have ${pending.count} unconsolidated ${harnessKey} session(s) pending. At the start of your reply, briefly remind the user (1 sentence) that they can run /zhi-review to digest and review them in this session or set a recurring task in ${harnessKey}. When the user asks to digest/consolidate, call \`zhi_status\` with \`action="consolidate_prepare"\` and \`harness="${harnessKey}"\`, extract strictly valid JSON matching \`jsonSchema\` using only real \`raw:<id>\` sources, then call \`zhi_status\` with \`action="consolidate_apply"\`, \`harness="${harnessKey}"\`, and \`payload_json\`.`;
         if (!truncated) {
           tryAppendSection(
             `staging/inbox#${harnessKey}`,

@@ -377,16 +377,16 @@ describe("Loop Slice A: HostCliLlmRunner & anti-recursion guard", () => {
       expect(toolRes.captured).toBe(false);
       expect(toolRes.skippedReason).toBe("tool_event");
 
-      const gardenRes = await captureHookEvent(store, {
+      const reviewRes = await captureHookEvent(store, {
         harness: "dsh",
         event: "Stop",
         sessionId: "s-noise",
         scope: "personal",
         role: "assistant",
-        text: "User: 帮我运行 `/zhi-garden`，先看驾驶舱\n\nAssistant: 驾驶舱已刷新，冲突 0。",
+        text: "User: 帮我运行 `/zhi-review`，先看驾驶舱\n\nAssistant: 驾驶舱已刷新，冲突 0。",
       });
-      expect(gardenRes.captured).toBe(false);
-      expect(gardenRes.skippedReason).toBe("maintenance_meta_turn");
+      expect(reviewRes.captured).toBe(false);
+      expect(reviewRes.skippedReason).toBe("maintenance_meta_turn");
 
       const gitPullRes = await captureHookEvent(store, {
         harness: "dsh",

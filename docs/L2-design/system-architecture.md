@@ -190,6 +190,6 @@ zhi/
 
 | 宿主 | 集成形态 | 生命周期对接 | 工作目录与工具接入 |
 | :--- | :--- | :--- | :--- |
-| **Antigravity** | 原生插件（`antigravity plugin install adapters/antigravity`） | `PreInvocation`（A 档注入 + 待沉淀提醒）、`PostToolUse` / `Stop`（轻缓冲） | stdio MCP（`zhi-mcp --harness antigravity`）+ 7 skills（含 `/zhi-consolidate`） |
+| **Antigravity** | 原生插件（`antigravity plugin install adapters/antigravity`） | `PreInvocation`（A 档注入 + 待沉淀提醒）、`Stop`（轻缓冲） | stdio MCP（`zhi-mcp --harness antigravity`）+ 统一 5 skills（`remember` / `ingest` / `search` / `review` / `status`） |
 | **Codex** | 原生插件（`codex plugin marketplace add .` + `codex plugin add zhi@zhi`） | `SessionStart`（A 档注入）、`UserPromptSubmit` / `PostToolUse` / `PreCompact` / `Stop` / `SessionEnd`（轻缓冲） | stdio MCP（`./hooks/run-mcp.sh`）+ 7 skills |
 | **DeepSeek Harness (`dsh`)** | 原生 Cordis ESM 插件（`dsh plugin --profile desktop/web add adapters/dsh`） | `system-prompt/assemble`（A 档注入 + B 档首轮预召回）、`session/event`（`turn/end` 轻缓冲，跳过沉淀元回合） | 透传 `session.header.cwd` 精确解析 `space:<slug>`；经 `@deepseek-ai/dsh-tools` 注册同款 6 工具（`Standard` 模式下完整生效；DSH `chat` 预设内核会屏蔽所有插件上下文与工具） |

@@ -1,10 +1,15 @@
 ---
 name: search
-description: Search zhi personal memory and LLM-Wiki knowledge using hybrid BM25 + RAG + graph recall.
+description: Search zhi personal memory, daily task history, and LLM-Wiki across spaces using hybrid BM25, vector RAG, and graph expansion.
 ---
 
-# Search Zhi
+# Zhi Search
 
-Call the `zhi_search` MCP tool with the user's question and optional filters (`scope`, `kind`, `top_k`, `include_history`).
+Use when recalling prior decisions, historical tasks, cold wiki notes, or archived raw sources.
 
-`zhi_search` returns compact summaries first. If a hit looks relevant, call `zhi_read` with its `id` or `uri` to inspect the full page and graph links. Always verify historical memories against current files and user instructions.
+## Procedure
+
+1. Call `zhi_search` with a concise `query` (and optional `scope`, `kind`, `top_k`, or `include_history: true` for superseded/retired items).
+2. For relevant hits that need full details, call `zhi_read` with the hit's ULID or `raw:<id>` (calling `zhi_read` also refreshes hot-set telemetry for cold pages).
+3. Follow `[[wikilinks]]` or provenance `sources` via `zhi_read` when deeper context is needed.
+4. Synthesize the answer clearly and cite the exact file paths or IDs used.
