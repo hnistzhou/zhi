@@ -2115,7 +2115,8 @@ export async function generateDashboard(
     scope: string;
     turns: number;
     date: string;
-    preview: string;
+    userPreview: string;
+    assistantPreview: string;
   }> = [];
 
   for (const entry of inboxEntries) {
@@ -2136,29 +2137,43 @@ export async function generateDashboard(
         scope: parsed.ingestedRaws[0]!.scope,
         turns: parsed.ingestedRaws.length,
         date: dateStr,
-        preview: titles.slice(0, 100),
+        userPreview: titles.slice(0, 160),
+        assistantPreview: "",
       });
     } else if (parsed.hookEvents.length > 0) {
       const visible = parsed.hookEvents.filter((e) => e.role !== "tool");
-      const firstText = (visible[0]?.text ?? parsed.hookEvents[0]?.text ?? "")
-        .replace(/^User:\s*/i, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      const snippet =
-        firstText.length > 90 ? `${firstText.slice(0, 90)}…` : firstText || "(empty)";
+      const lastEventText = visible[visible.length - 1]?.text ?? parsed.hookEvents[0]?.text ?? "";
+      const splitMatch = /^User:\s*([\s\S]*?)(?:\n\nAssistant:\s*([\s\S]*))?$/.exec(
+        lastEventText.trim(),
+      );
+      const rawUser = (splitMatch ? splitMatch[1] : lastEventText) ?? "";
+      const rawAssistant = (splitMatch ? splitMatch[2] : "") ?? "";
+      const cleanUser = rawUser.replace(/\s+/g, " ").trim();
+      const cleanAssistant = rawAssistant.replace(/\s+/g, " ").trim();
       pendingInboxItems.push({
         path: entry.path,
         harness: parsed.harness,
         scope: parsed.hookEvents[0]!.scope,
         turns: visible.length || parsed.hookEvents.length,
         date: dateStr,
-        preview: snippet,
+        userPreview:
+          cleanUser.length > 160 ? `${cleanUser.slice(0, 160)}…` : cleanUser || "(empty)",
+        assistantPreview:
+          cleanAssistant.length > 260
+            ? `${cleanAssistant.slice(0, 260)}…`
+            : cleanAssistant,
       });
     }
   }
   pendingInboxItems.sort((a, b) => a.date.localeCompare(b.date) || a.harness.localeCompare(b.harness));
 
-  const recentTasks: Array<{ path: string; title: string; scope: string; updatedAt: string }> = [];
+  const recentTasks: Array<{
+    path: string;
+    title: string;
+    scope: string;
+    updatedAt: string;
+    excerpt: string;
+  }> = [];
   for (const tf of taskFiles) {
     if (!tf.path.endsWith(".md")) continue;
     const snap = await store.storage.read(tf.path);
@@ -2168,18 +2183,24 @@ export async function generateDashboard(
       if (doc.frontmatter.status !== "active") continue;
       const updatedTs = Date.parse(doc.frontmatter.updated_at);
       if (!Number.isNaN(updatedTs) && nowMs - updatedTs <= 14 * 86_400_000) {
+        const bodyLines = doc.body.split("\n");
         const title =
-          doc.body
-            .split("\n")
+          bodyLines
             .find((l) => l.trim().startsWith("# "))
             ?.trim()
             .slice(2)
             .trim() ?? path.basename(tf.path, ".md");
+        const bodyText = bodyLines
+          .filter((l) => !l.trim().startsWith("# "))
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
         recentTasks.push({
           path: tf.path,
           title,
           scope: doc.frontmatter.scope,
           updatedAt: doc.frontmatter.updated_at,
+          excerpt: bodyText.length > 220 ? `${bodyText.slice(0, 220)}…` : bodyText,
         });
       }
     } catch {
@@ -2304,8 +2325,12 @@ export async function generateDashboard(
     lines.push(`- **待沉淀队列（${pendingInboxItems.length}）**：`);
     for (const item of pendingInboxItems.slice(0, 15)) {
       lines.push(
-        `  - [${item.harness}] (${item.scope}, ${item.turns} 条, ${item.date}): ${item.preview}`,
+        `  - \`${item.path}\` [${item.harness}] (${item.scope}, ${item.turns} 条, ${item.date})`,
       );
+      lines.push(`    - 提问：${item.userPreview}`);
+      if (item.assistantPreview) {
+        lines.push(`    - 结论摘录：${item.assistantPreview}`);
+      }
     }
   }
 
@@ -2343,7 +2368,10 @@ export async function generateDashboard(
     lines.push("- 暂无");
   } else {
     for (const t of recentTasks.slice(0, 10)) {
-      lines.push(`- [task] \`${t.path}\` — ${t.title} (${t.scope}, ${t.updatedAt.slice(0, 10)})`);
+      lines.push(`- [task] \`${t.path}\` — **${t.title}** (${t.scope}, ${t.updatedAt.slice(0, 10)})`);
+      if (t.excerpt) {
+        lines.push(`  - 摘要：${t.excerpt}`);
+      }
     }
   }
 
