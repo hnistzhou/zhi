@@ -11,6 +11,7 @@ import { type EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
 import {
   type ConsolidationExtractionPayload,
   applyConsolidation,
+  compactDocumentWithArchive,
   createEmbeddingProvider,
   forgetItem,
   generateDashboard,
@@ -19,6 +20,7 @@ import {
   readAudit,
   recordAudit,
   rememberItem,
+  restoreItem,
 } from "@zhi/pipeline";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -84,7 +86,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "zhi_read",
     description:
-      "Read the full Markdown content, metadata, outgoing wikilinks, and incoming graph links of a memory, wiki page, or raw source by id, uri, or logical path.",
+      "Read a memory, wiki page, or raw source progressively by id, uri, or logical path. Long documents are capped to read_default_max_tokens with a full heading outline; pass section or offset_chars to read specific parts.",
     inputSchema: {
       type: "object",
       properties: {
@@ -92,6 +94,20 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: "string",
           minLength: 1,
           description: "ULID, zhi:// URI, raw:<id>, or logical path",
+        },
+        section: {
+          type: "string",
+          description: "Optional heading name (from outline) to read a specific section",
+        },
+        offset_chars: {
+          type: "integer",
+          minimum: 0,
+          description: "Optional character offset for paginated continuation",
+        },
+        max_tokens: {
+          type: "integer",
+          minimum: 100,
+          description: "Optional token cap override for this read",
         },
       },
       required: ["target"],
@@ -120,6 +136,11 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
         pinned: { type: "boolean" },
         ttl_days: { type: "integer", minimum: 1 },
+        task_state: {
+          type: "string",
+          enum: ["ongoing", "completed"],
+          description: "Optional task lifecycle state (ongoing items never auto-retire)",
+        },
       },
       required: ["title", "content", "kind"],
       additionalProperties: false,
@@ -173,9 +194,19 @@ export const MCP_TOOLS: McpToolDefinition[] = [
             "dashboard",
             "pause",
             "resume",
+            "restore",
+            "compact",
             "consolidate_prepare",
             "consolidate_apply",
           ],
+        },
+        target: {
+          type: "string",
+          description: "Target id/uri/path for restore or compact actions",
+        },
+        content: {
+          type: "string",
+          description: "Compacted Markdown body for action=compact (original is automatically archived to raw/)",
         },
         reason: { type: "string" },
         limit: { type: "integer", minimum: 1, maximum: 100 },
@@ -215,8 +246,14 @@ async function resolveOptionalEmbedder(
 function textResult(
   payload: unknown,
   isError: boolean = false,
+  compactJson: boolean = false,
 ): { content: Array<{ type: "text"; text: string }>; isError: boolean } {
-  const text = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+  const text =
+    typeof payload === "string"
+      ? payload
+      : compactJson
+        ? JSON.stringify(payload)
+        : JSON.stringify(payload, null, 2);
   return {
     content: [{ type: "text" as const, text }],
     isError,
@@ -276,7 +313,11 @@ export async function callMcpTool(
             scope,
             currentSpace: resolveSpaceFromCwd(ctx.cwd),
             kind,
-            topK: typeof args.top_k === "number" ? args.top_k : undefined,
+            topK:
+              typeof args.top_k === "number"
+                ? args.top_k
+                : cfg.budgets.search_default_top_k,
+            maxCardRefs: cfg.budgets.search_card_max_refs,
             includeHistory: args.include_history === true,
             includeRaw: args.include_raw === true,
             hotWindowDays: cfg.loop.hot_window_days,
@@ -291,7 +332,7 @@ export async function callMcpTool(
           refs: res.hits.map((h) => h.id),
         });
 
-        return textResult(res);
+        return textResult(res, false, true);
       }
 
       case "zhi_read": {
@@ -300,15 +341,33 @@ export async function callMcpTool(
         if (ctx.index.stats().documents === 0) {
           await ctx.index.reindex(ctx.store);
         }
-        const doc = ctx.index.readDocument(target);
+        const cfg = await ctx.store.getConfig();
+        const maxTokens =
+          typeof args.max_tokens === "number" && args.max_tokens > 0
+            ? args.max_tokens
+            : cfg.budgets.read_default_max_tokens;
+        const offsetChars =
+          typeof args.offset_chars === "number" && args.offset_chars >= 0
+            ? args.offset_chars
+            : undefined;
+        const section =
+          typeof args.section === "string" && args.section.trim()
+            ? args.section.trim()
+            : undefined;
+        const doc = ctx.index.readDocument(target, {
+          maxTokens,
+          offsetChars,
+          section,
+          encoding: cfg.budgets.token_encoding,
+        });
         if (!doc) return textResult(`Document not found: ${target}`, true);
         await recordAudit(ctx.store, {
           action: "read",
           harness: ctx.harness,
-          summary: `read ${doc.path}`,
+          summary: `read ${doc.path}${doc.truncated ? ` (truncated ${doc.returnedTokens}/${doc.totalTokens}t)` : ""}`,
           refs: [doc.id],
         });
-        return textResult(doc);
+        return textResult(doc, false, true);
       }
 
       case "zhi_remember": {
@@ -349,6 +408,10 @@ export async function callMcpTool(
               : undefined,
             pinned: typeof args.pinned === "boolean" ? args.pinned : undefined,
             ttlDays: typeof args.ttl_days === "number" ? args.ttl_days : undefined,
+            taskState:
+              args.task_state === "ongoing" || args.task_state === "completed"
+                ? args.task_state
+                : undefined,
             author: "ai",
           },
           { embedder },
@@ -417,10 +480,40 @@ export async function callMcpTool(
         if (action === "dashboard") {
           const report = await generateDashboard(ctx.store, ctx.index);
           const snap = await ctx.store.storage.read(report.path);
-          return textResult({
-            report,
-            markdown: snap?.content ?? "",
-          });
+          return textResult(
+            {
+              report,
+              markdown: snap?.content ?? "",
+            },
+            false,
+            true,
+          );
+        }
+        if (action === "restore") {
+          const target = typeof args.target === "string" ? args.target.trim() : "";
+          if (!target) return textResult("target is required for action=restore", true);
+          const embedder = await resolveOptionalEmbedder(ctx);
+          const res = await restoreItem(ctx.store, ctx.index, target, { embedder });
+          return textResult(res, !res.found);
+        }
+        if (action === "compact") {
+          const target = typeof args.target === "string" ? args.target.trim() : "";
+          const content = typeof args.content === "string" ? args.content.trim() : "";
+          if (!target || !content) {
+            return textResult(
+              "target and content are required for action=compact",
+              true,
+            );
+          }
+          const embedder = await resolveOptionalEmbedder(ctx);
+          const res = await compactDocumentWithArchive(
+            ctx.store,
+            ctx.index,
+            target,
+            content,
+            { author: "human", embedder },
+          );
+          return textResult(res, !res.found);
         }
         if (action === "pause") {
           const reason = typeof args.reason === "string" ? args.reason : undefined;

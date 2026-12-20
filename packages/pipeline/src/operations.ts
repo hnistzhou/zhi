@@ -3,13 +3,17 @@ import {
   type AiWriteResult,
   type DocumentKind,
   type ScopeRef,
+  type TaskState,
   type ZhiDocument,
   type ZhiStore,
+  countTokens,
   extractWikiLinks,
   generateUlid,
+  hashBody,
   isValidScope,
   parseMarkdownDocument,
   serializeMarkdownDocument,
+  serializeRawDocument,
   writeDocumentAsAi,
   writeDocumentAsHuman,
 } from "@zhi/core";
@@ -34,7 +38,7 @@ import type { LlmClient } from "./llm.ts";
 
 export interface AuditEntry {
   timestamp: string;
-  action: "search" | "read" | "remember" | "forget" | "ingest" | "consolidate";
+  action: "search" | "read" | "remember" | "forget" | "restore" | "compact" | "ingest" | "consolidate";
   harness?: string | undefined;
   summary: string;
   refs: string[];
@@ -436,6 +440,7 @@ export interface RememberParams {
   supersedes?: string[] | undefined;
   pinned?: boolean | undefined;
   ttlDays?: number | null | undefined;
+  taskState?: TaskState | undefined;
   author?: "human" | "ai" | undefined;
   sources?: string[] | undefined;
 }
@@ -496,6 +501,15 @@ export async function rememberItem(
   let docId = generateUlid(now.getTime());
   let doc: ZhiDocument;
 
+  const config = await store.getConfig();
+  const inferredTaskState: TaskState | undefined =
+    params.taskState ??
+    (params.kind === "active"
+      ? "ongoing"
+      : params.kind === "task"
+        ? "completed"
+        : undefined);
+
   if (isAppendableFile && existingSnap) {
     const existing = parseMarkdownDocument(existingSnap.content);
     docId = existing.frontmatter.id;
@@ -504,6 +518,7 @@ export async function rememberItem(
     doc = {
       frontmatter: {
         ...existing.frontmatter,
+        ...(inferredTaskState ? { task_state: inferredTaskState } : {}),
         sources: Array.from(new Set([...existing.frontmatter.sources, ...sources])),
         entities: Array.from(
           new Set([...existing.frontmatter.entities, ...(params.entities ?? [])]),
@@ -524,9 +539,10 @@ export async function rememberItem(
         ttl_days:
           params.ttlDays !== undefined
             ? params.ttlDays
-            : params.kind === "active"
-              ? 14
+            : params.kind === "active" && config.lifecycle.active_auto_retire
+              ? config.budgets.active_default_ttl_days
               : null,
+        ...(inferredTaskState ? { task_state: inferredTaskState } : {}),
         supersedes: params.supersedes ?? [],
         superseded_by: null,
         sources,
@@ -688,6 +704,259 @@ export async function forgetItem(
   }
 
   return { found: false, mode: options?.hard ? "deleted" : "retired" };
+}
+
+export interface RestoreResult {
+  found: boolean;
+  restored: boolean;
+  path?: string | undefined;
+  id?: string | undefined;
+  previousStatus?: string | undefined;
+}
+
+/**
+ * Reversibly restore an archived (retired or superseded) document back to active status.
+ */
+export async function restoreItem(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  idOrUriOrPath: string,
+  options?: {
+    embedder?: EmbeddingProvider | undefined;
+    now?: Date | undefined;
+  },
+): Promise<RestoreResult> {
+  const now = options?.now ?? new Date();
+  const nowIso = now.toISOString();
+  const cleanTarget = idOrUriOrPath.trim();
+
+  const prefixes = ["wiki", "working", "profile"] as const;
+  for (const prefix of prefixes) {
+    const files = await store.storage.list(prefix);
+    for (const file of files) {
+      if (!file.path.endsWith(".md") || file.path === "wiki/log.md") continue;
+      const snap = await store.storage.read(file.path);
+      if (!snap) continue;
+      let doc: ZhiDocument;
+      try {
+        doc = parseMarkdownDocument(snap.content);
+      } catch {
+        continue;
+      }
+      if (
+        doc.frontmatter.id !== cleanTarget &&
+        doc.frontmatter.uri !== cleanTarget &&
+        file.path !== cleanTarget
+      ) {
+        continue;
+      }
+
+      const previousStatus = doc.frontmatter.status;
+      if (previousStatus === "active") {
+        return {
+          found: true,
+          restored: false,
+          path: file.path,
+          id: doc.frontmatter.id,
+          previousStatus,
+        };
+      }
+
+      const restoredDoc: ZhiDocument = {
+        frontmatter: {
+          ...doc.frontmatter,
+          status: "active",
+          superseded_by: null,
+          updated_at: nowIso,
+        },
+        body: doc.body,
+      };
+      await store.storage.write(
+        file.path,
+        serializeMarkdownDocument(restoredDoc),
+        snap.etag,
+      );
+      if (index) {
+        await index.upsertFile(store, file.path, options?.embedder);
+      }
+      if (file.path.startsWith("wiki/")) {
+        await refreshWikiIndexes(store, index, now);
+      }
+      await appendWikiLog(
+        store,
+        "restore",
+        [`Restored ${file.path} (${previousStatus} -> active, id=${doc.frontmatter.id})`],
+        nowIso,
+      );
+      await recordAudit(store, {
+        action: "restore",
+        summary: `restored ${file.path} from ${previousStatus}`,
+        refs: [doc.frontmatter.id],
+        timestamp: nowIso,
+      });
+      return {
+        found: true,
+        restored: true,
+        path: file.path,
+        id: doc.frontmatter.id,
+        previousStatus,
+      };
+    }
+  }
+
+  return { found: false, restored: false };
+}
+
+export interface CompactDocumentResult {
+  found: boolean;
+  path?: string | undefined;
+  id?: string | undefined;
+  archiveRawId?: string | undefined;
+  archiveRawPath?: string | undefined;
+  previousTokens: number;
+  compactedTokens: number;
+  outcome?: "written" | "conflict_preserved" | undefined;
+  conflictPath?: string | undefined;
+}
+
+/**
+ * Compact/rewrite an oversized document while ALWAYS archiving the full pre-compaction
+ * original text into immutable raw/YYYY/MM/<id>.raw.md and linking it in frontmatter.sources.
+ */
+export async function compactDocumentWithArchive(
+  store: ZhiStore,
+  index: ZhiIndex | null,
+  idOrUriOrPath: string,
+  compactedBody: string,
+  options?: {
+    author?: "human" | "ai" | undefined;
+    embedder?: EmbeddingProvider | undefined;
+    now?: Date | undefined;
+  },
+): Promise<CompactDocumentResult> {
+  const now = options?.now ?? new Date();
+  const nowIso = now.toISOString();
+  const config = await store.getConfig();
+  const encoding = config.budgets.token_encoding ?? "o200k_base";
+  const cleanTarget = idOrUriOrPath.trim();
+
+  const prefixes = ["wiki", "working", "profile"] as const;
+  for (const prefix of prefixes) {
+    const files = await store.storage.list(prefix);
+    for (const file of files) {
+      if (!file.path.endsWith(".md") || file.path === "wiki/log.md") continue;
+      const snap = await store.storage.read(file.path);
+      if (!snap) continue;
+      let doc: ZhiDocument;
+      try {
+        doc = parseMarkdownDocument(snap.content);
+      } catch {
+        continue;
+      }
+      if (
+        doc.frontmatter.id !== cleanTarget &&
+        doc.frontmatter.uri !== cleanTarget &&
+        file.path !== cleanTarget
+      ) {
+        continue;
+      }
+
+      const previousTokens = countTokens(doc.body, encoding);
+      const cleanCompacted = compactedBody.trim();
+      const compactedTokens = countTokens(cleanCompacted, encoding);
+
+      // Step 1: Always archive the complete pre-compaction version in raw/YYYY/MM/
+      const archiveRawId = generateUlid(now.getTime());
+      const yyyy = nowIso.slice(0, 4);
+      const mm = nowIso.slice(5, 7);
+      const archiveRawPath = `raw/${yyyy}/${mm}/${archiveRawId}.raw.md`;
+      const titleLine =
+        doc.body
+          .split("\n")
+          .find((l) => l.trim().startsWith("# "))
+          ?.trim()
+          .slice(2)
+          .trim() ?? path.basename(file.path, ".md");
+      await store.storage.write(
+        archiveRawPath,
+        serializeRawDocument({
+          frontmatter: {
+            id: archiveRawId,
+            uri: `zhi://raw/${archiveRawId}`,
+            scope: doc.frontmatter.scope,
+            kind: "raw",
+            source_channel: "compaction-archive",
+            source_ref: `${doc.frontmatter.uri}#pre-compact-${nowIso.slice(0, 10)}`,
+            title: `Pre-compaction snapshot: ${titleLine}`,
+            content_hash: hashBody(snap.content),
+            attachment: null,
+            ingested_at: nowIso,
+          },
+          body: doc.body,
+        }),
+        null,
+      );
+      if (index) {
+        await index.upsertFile(store, archiveRawPath, options?.embedder);
+      }
+
+      // Step 2: Write compacted document referencing the immutable snapshot in sources
+      const updatedDoc: ZhiDocument = {
+        frontmatter: {
+          ...doc.frontmatter,
+          sources: Array.from(
+            new Set([...doc.frontmatter.sources, `raw:${archiveRawId}`]),
+          ),
+          updated_at: nowIso,
+        },
+        body: cleanCompacted,
+      };
+
+      let outcome: "written" | "conflict_preserved" = "written";
+      let conflictPath: string | undefined;
+      if (options?.author === "ai") {
+        const res = await writeDocumentAsAi(store.storage, file.path, updatedDoc, now);
+        outcome = res.outcome;
+        if (res.outcome === "conflict_preserved") {
+          conflictPath = res.conflictPath;
+        }
+      } else {
+        await writeDocumentAsHuman(store.storage, file.path, updatedDoc, snap.etag);
+      }
+
+      if (outcome === "written" && index) {
+        await index.upsertFile(store, file.path, options?.embedder);
+      }
+      await appendWikiLog(
+        store,
+        "compact",
+        [
+          `Compacted ${file.path} (${previousTokens} -> ${compactedTokens} tokens; original preserved at raw:${archiveRawId})`,
+        ],
+        nowIso,
+      );
+      await recordAudit(store, {
+        action: "compact",
+        summary: `compacted ${file.path} (${previousTokens} -> ${compactedTokens}t, archive=raw:${archiveRawId})`,
+        refs: [doc.frontmatter.id, `raw:${archiveRawId}`],
+        timestamp: nowIso,
+      });
+
+      return {
+        found: true,
+        path: file.path,
+        id: doc.frontmatter.id,
+        archiveRawId,
+        archiveRawPath,
+        previousTokens,
+        compactedTokens,
+        outcome,
+        conflictPath,
+      };
+    }
+  }
+
+  return { found: false, previousTokens: 0, compactedTokens: 0 };
 }
 
 export interface ExtractedProposal {
@@ -1181,6 +1450,7 @@ async function applyExtractedPayload(
 ): Promise<ApplyPayloadResult> {
   const now = context.now;
   const nowIso = now.toISOString();
+  const config = await store.getConfig();
   const writtenPaths: string[] = [];
   const conflictPaths: string[] = [];
   const autoPromotedPreferences: string[] = [];
@@ -1404,7 +1674,16 @@ async function applyExtractedPayload(
         kind: effectiveKind,
         status: "active",
         pinned: false,
-        ttl_days: item.ttl_days ?? (effectiveKind === "active" ? 14 : null),
+        ttl_days:
+          item.ttl_days ??
+          (effectiveKind === "active" && config.lifecycle.active_auto_retire
+            ? config.budgets.active_default_ttl_days
+            : null),
+        ...(effectiveKind === "active"
+          ? { task_state: "ongoing" as const }
+          : effectiveKind === "task"
+            ? { task_state: "completed" as const }
+            : {}),
         supersedes: effectiveSupersedes,
         superseded_by: null,
         sources: verifiedSources,
@@ -1879,10 +2158,19 @@ export async function consolidate(
       await store.storage.delete(emptyPath);
     }
 
-    // TTL decay sweep + weekly 365-day orphan cold retirement (Constitution Rule 10 & L3-004)
+    // State-driven soft-archival sweep (reversible via zhi restore & searchable via include_history):
+    // - Ongoing active items (kind="active" or task_state="ongoing") NEVER auto-retire by age/count
+    //   when config.lifecycle.active_auto_retire is false.
+    // - Historical working/daily > daily_archive_days soft-archives to status="retired".
+    // - Completed working/tasks > completed_task_archive_days (by last activity/recall) soft-archives.
+    // - Weekly orphan cold wiki pages > wiki_orphan_archive_days soft-archive.
     const retiredExpired: string[] = [];
     const telemetryMap = index ? index.getAllTelemetry() : new Map();
-    const coldRetireDays = config.loop.cold_retire_days;
+    const coldRetireDays = config.lifecycle.wiki_orphan_archive_days ?? config.loop.cold_retire_days;
+    const dailyArchiveDays = config.lifecycle.daily_archive_days;
+    const completedTaskArchiveDays = config.lifecycle.completed_task_archive_days;
+    const activeAutoRetire = config.lifecycle.active_auto_retire === true;
+
     for (const prefix of ["working", "wiki"] as const) {
       const files = await store.storage.list(prefix);
       for (const file of files) {
@@ -1907,11 +2195,41 @@ export async function consolidate(
           continue;
         }
 
+        const isOngoingActive =
+          doc.frontmatter.kind === "active" ||
+          doc.frontmatter.task_state === "ongoing";
+
+        if (isOngoingActive && !activeAutoRetire) {
+          // Hard invariant: ongoing active items are NEVER auto-retired by age or count
+          continue;
+        }
+
+        const updatedTs = Date.parse(doc.frontmatter.updated_at);
+        const tel = telemetryMap.get(doc.frontmatter.id);
+        const recalledTs = tel?.lastRecalledAt
+          ? Date.parse(tel.lastRecalledAt)
+          : Number.NaN;
+        const lastActivityTs = Number.isNaN(recalledTs)
+          ? updatedTs
+          : Math.max(updatedTs, recalledTs);
+        const ageDays = (now.getTime() - updatedTs) / 86_400_000;
+        const inactiveDays = (now.getTime() - lastActivityTs) / 86_400_000;
+
         let shouldRetire = false;
         if (doc.frontmatter.ttl_days !== null) {
-          const ageDays =
-            (now.getTime() - Date.parse(doc.frontmatter.updated_at)) / 86_400_000;
           if (ageDays > doc.frontmatter.ttl_days) {
+            shouldRetire = true;
+          }
+        } else if (doc.frontmatter.kind === "daily" && dailyArchiveDays > 0) {
+          if (ageDays > dailyArchiveDays) {
+            shouldRetire = true;
+          }
+        } else if (
+          doc.frontmatter.kind === "task" &&
+          doc.frontmatter.task_state !== "ongoing" &&
+          completedTaskArchiveDays > 0
+        ) {
+          if (inactiveDays > completedTaskArchiveDays) {
             shouldRetire = true;
           }
         } else if (
@@ -1919,15 +2237,6 @@ export async function consolidate(
           prefix === "wiki" &&
           doc.frontmatter.kind !== "index"
         ) {
-          const tel = telemetryMap.get(doc.frontmatter.id);
-          const updatedTs = Date.parse(doc.frontmatter.updated_at);
-          const recalledTs = tel?.lastRecalledAt
-            ? Date.parse(tel.lastRecalledAt)
-            : Number.NaN;
-          const lastActivityTs = Number.isNaN(recalledTs)
-            ? updatedTs
-            : Math.max(updatedTs, recalledTs);
-          const inactiveDays = (now.getTime() - lastActivityTs) / 86_400_000;
           if (inactiveDays > coldRetireDays) {
             const hasIncoming = index
               ? index.hasActiveIncomingWikilinks(
@@ -2079,6 +2388,7 @@ export interface DashboardReport {
   path: string;
   conflictsCount: number;
   duplicatePairsCount: number;
+  compactionCandidatesCount: number;
   recentCount: number;
   topRecalledCount: number;
   upcomingRetireCount: number;
@@ -2216,7 +2526,32 @@ export async function generateDashboard(
 
   const recentDocs: Array<{ path: string; title: string; kind: string; updatedAt: string }> = [];
   const upcomingRetire: Array<{ path: string; title: string; inactiveDays: number }> = [];
+  const compactionCandidates: Array<{ path: string; title: string; tokens: number; updates: number; reason: string }> = [];
   const spaceStats = new Map<string, { total: number; hot: number }>();
+  const encoding = config.budgets.token_encoding ?? "o200k_base";
+  const prefWarnTokens = config.lifecycle.compaction_triggers.preferences_warn_tokens;
+  const wikiWarnTokens = config.lifecycle.compaction_triggers.wiki_page_warn_tokens;
+  const wikiWarnUpdates = config.lifecycle.compaction_triggers.wiki_page_warn_updates;
+
+  // Check if profile/preferences.md exceeds compaction warning threshold
+  const prefSnap = await store.storage.read("profile/preferences.md");
+  if (prefSnap) {
+    try {
+      const prefDoc = parseMarkdownDocument(prefSnap.content);
+      const prefTokens = countTokens(prefDoc.body, encoding);
+      if (prefTokens > prefWarnTokens) {
+        compactionCandidates.push({
+          path: "profile/preferences.md",
+          title: "Preferences",
+          tokens: prefTokens,
+          updates: 0,
+          reason: `超出常驻偏好告警阈值 (${prefTokens} > ${prefWarnTokens} ${encoding} tokens)，建议精简或拆分条件偏好（压缩前自动备份原文到 raw/）`,
+        });
+      }
+    } catch {
+      // Skip invalid preferences file
+    }
+  }
 
   for (const file of wikiFiles) {
     if (
@@ -2255,6 +2590,19 @@ export async function generateDashboard(
       st.total++;
       if (hot) st.hot++;
       spaceStats.set(space, st);
+
+      const pageTokens = countTokens(doc.body, encoding);
+      const updateMatches = doc.body.match(/^## Update \(/gm);
+      const updateCount = updateMatches ? updateMatches.length : 0;
+      if (pageTokens > wikiWarnTokens || updateCount >= wikiWarnUpdates) {
+        compactionCandidates.push({
+          path: file.path,
+          title,
+          tokens: pageTokens,
+          updates: updateCount,
+          reason: `${pageTokens} tokens / ${updateCount} 次追加更新，建议重压缩整理（原文自动归档至 raw/）`,
+        });
+      }
 
       const updatedTs = Date.parse(doc.frontmatter.updated_at);
       if (!Number.isNaN(updatedTs) && nowMs - updatedTs <= 7 * 86_400_000) {
@@ -2356,6 +2704,13 @@ export async function generateDashboard(
     }
   }
 
+  if (compactionCandidates.length > 0) {
+    lines.push(`- **待重压缩精简项（${compactionCandidates.length}）**：`);
+    for (const c of compactionCandidates.slice(0, 10)) {
+      lines.push(`  - \`${c.path}\` (${c.title}): ${c.reason}`);
+    }
+  }
+
   if (brokenLinks.length > 0) {
     lines.push(`- **断链警告（${brokenLinks.length}）**：`);
     for (const b of brokenLinks.slice(0, 10)) {
@@ -2429,6 +2784,7 @@ export async function generateDashboard(
     path: dashboardPath,
     conflictsCount: conflicts.length,
     duplicatePairsCount: duplicates.length,
+    compactionCandidatesCount: compactionCandidates.length,
     recentCount: recentDocs.length,
     topRecalledCount: topRecalled.length,
     upcomingRetireCount: upcomingRetire.length,
@@ -2440,6 +2796,7 @@ export async function lintStore(
   now: Date = new Date(),
   index?: ZhiIndex | null,
 ): Promise<LintReport> {
+  const config = await store.getConfig();
   const issues: LintIssue[] = [];
   const allPaths = new Set<string>();
   const allDocs: Array<{ path: string; doc: ZhiDocument }> = [];
@@ -2498,8 +2855,14 @@ export async function lintStore(
       });
     }
 
-    // 3. Check expired TTL not yet retired
-    if (fm.status === "active" && !fm.pinned && fm.ttl_days !== null) {
+    // 3. Check expired TTL not yet retired (skip ongoing active items when active_auto_retire=false)
+    const isOngoing = fm.kind === "active" || fm.task_state === "ongoing";
+    if (
+      fm.status === "active" &&
+      !fm.pinned &&
+      fm.ttl_days !== null &&
+      !(isOngoing && !config.lifecycle.active_auto_retire)
+    ) {
       const ageDays = (now.getTime() - Date.parse(fm.updated_at)) / 86_400_000;
       if (ageDays > fm.ttl_days) {
         issues.push({

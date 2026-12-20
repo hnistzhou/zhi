@@ -100,6 +100,16 @@ export function validateFrontmatter(data: unknown): DocumentFrontmatter {
     issues.push("ttl_days must be null or a positive integer");
   }
 
+  const taskStateRaw = record.task_state === undefined ? undefined : record.task_state;
+  if (
+    taskStateRaw !== undefined &&
+    taskStateRaw !== null &&
+    taskStateRaw !== "ongoing" &&
+    taskStateRaw !== "completed"
+  ) {
+    issues.push("task_state must be ongoing, completed, or null");
+  }
+
   const supersedes = asStringArray(record.supersedes, "supersedes", issues);
 
   const supersededBy =
@@ -132,6 +142,9 @@ export function validateFrontmatter(data: unknown): DocumentFrontmatter {
     status: statusRaw as DocumentFrontmatter["status"],
     pinned: pinned as boolean,
     ttl_days: ttlRaw as number | null,
+    ...(taskStateRaw === "ongoing" || taskStateRaw === "completed"
+      ? { task_state: taskStateRaw }
+      : {}),
     supersedes,
     superseded_by: supersededBy as string | null,
     sources,
@@ -159,6 +172,7 @@ export function serializeMarkdownDocument(doc: ZhiDocument): string {
     status: validated.status,
     pinned: validated.pinned,
     ttl_days: validated.ttl_days,
+    ...(validated.task_state ? { task_state: validated.task_state } : {}),
     supersedes: validated.supersedes,
     superseded_by: validated.superseded_by,
     sources: validated.sources,

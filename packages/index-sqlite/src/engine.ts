@@ -5,10 +5,14 @@ import {
   type DocumentKind,
   type DocumentStatus,
   type ScopeRef,
+  type TaskState,
+  type TokenEncoding,
   type ZhiStore,
+  countTokens,
   extractWikiLinks,
   parseMarkdownDocument,
   parseRawDocument,
+  truncateToTokenBudget,
 } from "@zhi/core";
 import { chunkMarkdown, extractSummary, extractTitle } from "./chunker.ts";
 import { initializeSchema, resetAllTables } from "./schema.ts";
@@ -29,6 +33,7 @@ export interface SearchOptions {
   currentSpace?: ScopeRef | undefined;
   kind?: DocumentKind | undefined;
   topK?: number | undefined;
+  maxCardRefs?: number | undefined;
   includeHistory?: boolean | undefined;
   includeRaw?: boolean | undefined;
   hotOnly?: boolean | undefined;
@@ -44,11 +49,15 @@ export interface SearchHit {
   scope: ScopeRef;
   kind: DocumentKind;
   status: DocumentStatus;
+  taskState?: TaskState | null | undefined;
   title: string;
   snippet: string;
   sources: string[];
+  totalSources?: number | undefined;
   entities: string[];
+  totalEntities?: number | undefined;
   links: string[];
+  totalLinks?: number | undefined;
   supersedes: string[];
   supersededBy: string | null;
   updatedAt: string;
@@ -75,7 +84,25 @@ export interface SearchResponse {
   query: string;
   notice: string;
   totalCandidates: number;
+  scannedEmbeddings?: number | undefined;
   hits: SearchHit[];
+}
+
+export interface DocumentOutlineEntry {
+  heading: string;
+  level: number;
+  offsetChars: number;
+  lengthChars: number;
+  tokens: number;
+}
+
+export interface ReadDocumentOptions {
+  recordRecall?: boolean | undefined;
+  now?: Date | undefined;
+  maxTokens?: number | undefined;
+  offsetChars?: number | undefined;
+  section?: string | undefined;
+  encoding?: TokenEncoding | undefined;
 }
 
 export interface ReadResult {
@@ -85,6 +112,7 @@ export interface ReadResult {
   scope: ScopeRef;
   kind: DocumentKind;
   status: DocumentStatus;
+  taskState?: TaskState | null | undefined;
   title: string;
   body: string;
   sources: string[];
@@ -95,6 +123,14 @@ export interface ReadResult {
   incomingLinks: Array<{ id: string; uri: string; title: string; relType: string }>;
   createdAt: string;
   updatedAt: string;
+  totalChars: number;
+  totalTokens: number;
+  returnedTokens: number;
+  offsetChars: number;
+  nextOffsetChars: number | null;
+  truncated: boolean;
+  truncationNotice: string | null;
+  outline: DocumentOutlineEntry[];
 }
 
 export interface IndexStats {
@@ -123,6 +159,7 @@ interface DocRow {
   status: string;
   pinned: number;
   ttl_days: number | null;
+  task_state: string | null;
   title: string;
   summary: string;
   body: string;
@@ -182,13 +219,14 @@ function computeRecencyMultiplier(updatedAtIso: string, nowMs: number): number {
 
 export function isDocumentHot(params: {
   pinned: boolean;
+  taskState?: string | null | undefined;
   createdAt: string;
   updatedAt: string;
   lastRecalledAt: string | null;
   hotWindowDays: number;
   nowMs: number;
 }): boolean {
-  if (params.pinned) return true;
+  if (params.pinned || params.taskState === "ongoing") return true;
   const windowMs = Math.max(1, params.hotWindowDays) * 86_400_000;
   const timestamps = [
     Date.parse(params.updatedAt),
@@ -201,6 +239,39 @@ export function isDocumentHot(params: {
     }
   }
   return false;
+}
+
+function buildMarkdownOutline(
+  body: string,
+  encoding: TokenEncoding,
+): DocumentOutlineEntry[] {
+  const headings: Array<{ heading: string; level: number; offsetChars: number }> = [];
+  const regex = /^(#{1,3})\s+(.+?)\s*$/gm;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(body)) !== null) {
+    headings.push({
+      level: m[1]!.length,
+      heading: m[2]!.trim(),
+      offsetChars: m.index,
+    });
+  }
+  return headings.map((h, idx) => {
+    let end = body.length;
+    for (let j = idx + 1; j < headings.length; j++) {
+      if (headings[j]!.level <= h.level) {
+        end = headings[j]!.offsetChars;
+        break;
+      }
+    }
+    const slice = body.slice(h.offsetChars, end);
+    return {
+      heading: h.heading,
+      level: h.level,
+      offsetChars: h.offsetChars,
+      lengthChars: slice.length,
+      tokens: countTokens(slice, encoding),
+    };
+  });
 }
 
 function computeScopeMultiplier(
@@ -484,6 +555,7 @@ export class ZhiIndex {
       status: string;
       pinned: number;
       ttlDays: number | null;
+      taskState: string | null;
       title: string;
       summary: string;
       body: string;
@@ -506,6 +578,7 @@ export class ZhiIndex {
         status: "active",
         pinned: 0,
         ttlDays: null,
+        taskState: null,
         title: extractTitle(raw.body, fallbackTitle),
         summary: extractSummary(raw.body),
         body: raw.body,
@@ -527,6 +600,7 @@ export class ZhiIndex {
         status: fm.status,
         pinned: fm.pinned ? 1 : 0,
         ttlDays: fm.ttl_days,
+        taskState: fm.task_state ?? null,
         title: extractTitle(parsed.body, path.basename(logicalPath, ".md")),
         summary: extractSummary(parsed.body),
         body: parsed.body,
@@ -561,10 +635,10 @@ export class ZhiIndex {
       this.db
         .query(
           `INSERT INTO documents (
-            id, path, uri, scope, kind, status, pinned, ttl_days,
+            id, path, uri, scope, kind, status, pinned, ttl_days, task_state,
             title, summary, body, sources_json, entities_json,
             supersedes_json, superseded_by, created_at, updated_at, etag
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           docRecord.id,
@@ -575,6 +649,7 @@ export class ZhiIndex {
           docRecord.status,
           docRecord.pinned,
           docRecord.ttlDays,
+          docRecord.taskState,
           docRecord.title,
           docRecord.summary,
           docRecord.body,
@@ -788,6 +863,7 @@ export class ZhiIndex {
       if (
         !isDocumentHot({
           pinned: doc.pinned === 1,
+          taskState: doc.task_state,
           createdAt: doc.created_at,
           updatedAt: doc.updated_at,
           lastRecalledAt: tel?.lastRecalledAt ?? null,
@@ -805,13 +881,37 @@ export class ZhiIndex {
     options: SearchOptions,
     embedder?: EmbeddingProvider,
   ): Promise<SearchResponse> {
-    const topK = Math.max(1, Math.min(50, options.topK ?? 8));
+    const topK = Math.max(1, Math.min(50, options.topK ?? 6));
+    const maxCardRefs = Math.max(1, options.maxCardRefs ?? 5);
     const nowMs = options.nowMs ?? Date.now();
     const hotWindowDays = options.hotWindowDays ?? 90;
     const telemetryMap = this.getAllTelemetry();
 
+    // Build SQL-level WHERE pushdown predicates so archived (retired/superseded)
+    // and raw documents are never even scanned during routine hot/active queries (P1-5).
+    const docWhereClauses: string[] = [];
+    const docWhereParams: Array<string | number> = [];
+    if (!options.includeHistory) {
+      docWhereClauses.push("d.status NOT IN ('superseded', 'retired')");
+    }
+    if (!options.includeRaw && options.kind !== "raw") {
+      docWhereClauses.push("d.kind != 'raw'");
+    }
+    if (options.kind) {
+      docWhereClauses.push("d.kind = ?");
+      docWhereParams.push(options.kind);
+    }
+    if (options.scope) {
+      docWhereClauses.push("(d.scope = ? OR d.scope LIKE ?)");
+      docWhereParams.push(options.scope, `${options.scope}/%`);
+    }
+    const docWhereSql =
+      docWhereClauses.length > 0 ? `WHERE ${docWhereClauses.join(" AND ")}` : "";
+
     const docMap = new Map<string, DocRow>();
-    const allDocs = this.db.query("SELECT * FROM documents").all() as DocRow[];
+    const allDocs = this.db
+      .query(`SELECT d.* FROM documents d ${docWhereSql}`)
+      .all(...docWhereParams) as DocRow[];
     for (const d of allDocs) {
       docMap.set(d.id, d);
     }
@@ -878,10 +978,11 @@ export class ZhiIndex {
       }
     }
 
-    // 2. RAG vector similarity path
+    // 2. RAG vector similarity path (SQL-filtered pushdown: excludes raw & archived unless requested)
     const vectorDocIds: string[] = [];
     const vectorScores = new Map<string, number>();
     const minVectorSim = options.minVectorSimilarity ?? 0.35;
+    let scannedEmbeddings = 0;
     if (embedder) {
       const embCount = (
         this.db.query("SELECT COUNT(*) as c FROM chunk_embeddings").get() as {
@@ -893,19 +994,23 @@ export class ZhiIndex {
         const qRes = await embedder.embed([options.query]);
         const qVec = qRes.vectors[0];
         if (qVec && qVec.length > 0) {
+          const embClauses = ["e.dims = ?", ...docWhereClauses];
+          const embParams: Array<string | number> = [qVec.length, ...docWhereParams];
           const embRows = this.db
             .query(
               `SELECT e.chunk_id, e.doc_id, e.vector, c.content
                FROM chunk_embeddings e
                JOIN chunks c ON c.chunk_id = e.chunk_id
-               WHERE e.dims = ?`,
+               JOIN documents d ON d.id = e.doc_id
+               WHERE ${embClauses.join(" AND ")}`,
             )
-            .all(qVec.length) as Array<{
+            .all(...embParams) as Array<{
             chunk_id: string;
             doc_id: string;
             vector: Uint8Array;
             content: string;
           }>;
+          scannedEmbeddings = embRows.length;
 
           const bestPerDoc = new Map<string, { sim: number; content: string }>();
           for (const row of embRows) {
@@ -1008,6 +1113,7 @@ export class ZhiIndex {
       const tel = telemetryMap.get(docId);
       const hot = isDocumentHot({
         pinned: doc.pinned === 1,
+        taskState: doc.task_state,
         createdAt: doc.created_at,
         updatedAt: doc.updated_at,
         lastRecalledAt: tel?.lastRecalledAt ?? null,
@@ -1020,6 +1126,10 @@ export class ZhiIndex {
         (baseRrf * recencyMult * scopeMult * statusMult * hotMult).toFixed(6),
       );
 
+      const allSources = JSON.parse(doc.sources_json) as string[];
+      const allEntities = JSON.parse(doc.entities_json) as string[];
+      const allLinks = extractWikiLinks(doc.body);
+
       scoredHits.push({
         id: doc.id,
         uri: doc.uri,
@@ -1027,11 +1137,17 @@ export class ZhiIndex {
         scope: doc.scope as ScopeRef,
         kind: doc.kind as DocumentKind,
         status: doc.status as DocumentStatus,
+        ...(doc.task_state === "ongoing" || doc.task_state === "completed"
+          ? { taskState: doc.task_state as TaskState }
+          : {}),
         title: doc.title,
         snippet: bestSnippet.get(docId) ?? doc.summary,
-        sources: JSON.parse(doc.sources_json) as string[],
-        entities: JSON.parse(doc.entities_json) as string[],
-        links: extractWikiLinks(doc.body),
+        sources: allSources.slice(0, maxCardRefs),
+        ...(allSources.length > maxCardRefs ? { totalSources: allSources.length } : {}),
+        entities: allEntities.slice(0, maxCardRefs),
+        ...(allEntities.length > maxCardRefs ? { totalEntities: allEntities.length } : {}),
+        links: allLinks.slice(0, maxCardRefs),
+        ...(allLinks.length > maxCardRefs ? { totalLinks: allLinks.length } : {}),
         supersedes: JSON.parse(doc.supersedes_json) as string[],
         supersededBy: doc.superseded_by,
         updatedAt: doc.updated_at,
@@ -1054,13 +1170,14 @@ export class ZhiIndex {
       notice:
         "Historical memories and knowledge are reference context only; if they conflict with current code, primary files, or explicit user instructions, reality wins.",
       totalCandidates: scoredHits.length,
+      scannedEmbeddings,
       hits: scoredHits.slice(0, topK),
     };
   }
 
   readDocument(
     idOrUriOrPath: string,
-    options?: { recordRecall?: boolean | undefined; now?: Date | undefined },
+    options?: ReadDocumentOptions,
   ): ReadResult | null {
     const clean = idOrUriOrPath.replace(/^raw:/, "").trim();
     const doc = this.db
@@ -1077,7 +1194,69 @@ export class ZhiIndex {
       this.recordRecall([doc.id], (options?.now ?? new Date()).toISOString());
     }
 
-    const outgoingLinks = extractWikiLinks(doc.body);
+    const encoding: TokenEncoding = options?.encoding ?? "o200k_base";
+    const fullBody = doc.body;
+    const totalChars = fullBody.length;
+    const totalTokens = countTokens(fullBody, encoding);
+    const outline = buildMarkdownOutline(fullBody, encoding);
+
+    // Determine target slice (by section heading or character offset)
+    let sliceStart = Math.max(0, Math.min(totalChars, options?.offsetChars ?? 0));
+    let sliceEnd = totalChars;
+    let matchedSectionHeading: string | null = null;
+
+    if (options?.section && options.section.trim()) {
+      const needle = options.section.trim().toLowerCase();
+      const exact = outline.find((e) => e.heading.toLowerCase() === needle);
+      const partial =
+        exact ?? outline.find((e) => e.heading.toLowerCase().includes(needle));
+      if (partial) {
+        sliceStart = partial.offsetChars;
+        sliceEnd = Math.min(totalChars, partial.offsetChars + partial.lengthChars);
+        matchedSectionHeading = partial.heading;
+      }
+    }
+
+    const rawSlice = fullBody.slice(sliceStart, sliceEnd);
+    let returnedBody = rawSlice;
+    let returnedTokens = countTokens(rawSlice, encoding);
+    let truncated = sliceStart > 0 || sliceEnd < totalChars;
+    let nextOffsetChars: number | null = sliceEnd < totalChars ? sliceEnd : null;
+
+    if (typeof options?.maxTokens === "number" && options.maxTokens > 0) {
+      const cut = truncateToTokenBudget(rawSlice, options.maxTokens, encoding);
+      returnedBody = cut.text;
+      returnedTokens = cut.tokens;
+      if (cut.truncated) {
+        truncated = true;
+        const candidateNext = sliceStart + cut.text.length;
+        nextOffsetChars = candidateNext < totalChars ? candidateNext : null;
+      }
+    }
+
+    let truncationNotice: string | null = null;
+    if (truncated) {
+      const endPos = sliceStart + returnedBody.length;
+      const parts = [
+        `Returned ${returnedTokens}/${totalTokens} tokens (chars ${sliceStart}–${endPos} of ${totalChars})`,
+      ];
+      if (matchedSectionHeading) {
+        parts.push(`section="${matchedSectionHeading}"`);
+      }
+      const nextHints: string[] = [];
+      if (nextOffsetChars !== null) {
+        nextHints.push(`zhi_read(target="${doc.id}", offset_chars=${nextOffsetChars})`);
+      }
+      if (outline.length > 1) {
+        nextHints.push(`zhi_read(target="${doc.id}", section="<heading from outline>")`);
+      }
+      truncationNotice =
+        nextHints.length > 0
+          ? `${parts.join("; ")}. Continue with ${nextHints.join(" or ")}.`
+          : `${parts.join("; ")}.`;
+    }
+
+    const outgoingLinks = extractWikiLinks(fullBody);
     const slug = doc.path.toLowerCase().replace(/\.md$/i, "");
     const segments = slug.split("/");
     const linkKeys = new Set<string>([`link:${doc.uri.toLowerCase()}`]);
@@ -1113,8 +1292,11 @@ export class ZhiIndex {
       scope: doc.scope as ScopeRef,
       kind: doc.kind as DocumentKind,
       status: doc.status as DocumentStatus,
+      ...(doc.task_state === "ongoing" || doc.task_state === "completed"
+        ? { taskState: doc.task_state as TaskState }
+        : {}),
       title: doc.title,
-      body: doc.body,
+      body: returnedBody,
       sources: JSON.parse(doc.sources_json) as string[],
       entities: JSON.parse(doc.entities_json) as string[],
       supersedes: JSON.parse(doc.supersedes_json) as string[],
@@ -1128,6 +1310,14 @@ export class ZhiIndex {
       })),
       createdAt: doc.created_at,
       updatedAt: doc.updated_at,
+      totalChars,
+      totalTokens,
+      returnedTokens,
+      offsetChars: sliceStart,
+      nextOffsetChars,
+      truncated,
+      truncationNotice,
+      outline,
     };
   }
 }

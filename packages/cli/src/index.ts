@@ -15,6 +15,7 @@ import {
   assembleFirstTurnPreRecall,
   assembleStartupContext,
   captureHookEvent,
+  compactDocumentWithArchive,
   consolidate,
   createEmbeddingProvider,
   createHarnessLlmResolver,
@@ -28,6 +29,7 @@ import {
   readAudit,
   recordAudit,
   rememberItem,
+  restoreItem,
   setupStore,
   uninstallSchedule,
 } from "@zhi/pipeline";
@@ -115,6 +117,9 @@ interface ParsedArgs {
   topK: number | undefined;
   limit: number | undefined;
   maxTokens: number | undefined;
+  offsetChars: number | undefined;
+  section: string | undefined;
+  full: boolean;
   includeHistory: boolean;
   includeRaw: boolean;
   hard: boolean;
@@ -149,6 +154,9 @@ function parseArgs(argv: string[]): ParsedArgs {
   let topK: number | undefined;
   let limit: number | undefined;
   let maxTokens: number | undefined;
+  let offsetChars: number | undefined;
+  let section: string | undefined;
+  let full = false;
   let includeHistory = false;
   let includeRaw = false;
   let hard = false;
@@ -240,6 +248,15 @@ function parseArgs(argv: string[]): ParsedArgs {
       [val, i] = takeValue(arg, "--max-tokens", i);
       const n = Number(val);
       if (Number.isInteger(n) && n > 0) maxTokens = n;
+    } else if (arg === "--offset-chars" || arg.startsWith("--offset-chars=")) {
+      let val: string | undefined;
+      [val, i] = takeValue(arg, "--offset-chars", i);
+      const n = Number(val);
+      if (Number.isInteger(n) && n >= 0) offsetChars = n;
+    } else if (arg === "--section" || arg.startsWith("--section=")) {
+      [section, i] = takeValue(arg, "--section", i);
+    } else if (arg === "--full") {
+      full = true;
     } else if (!command && !arg.startsWith("-")) {
       command = arg;
     } else {
@@ -274,6 +291,9 @@ function parseArgs(argv: string[]): ParsedArgs {
     topK,
     limit,
     maxTokens,
+    offsetChars,
+    section,
+    full,
     includeHistory,
     includeRaw,
     hard,
@@ -611,7 +631,8 @@ export async function runCli(
               scope: scopeFilter,
               currentSpace: resolveSpaceFromCwd(args.cwd ?? process.cwd()),
               kind: kindFilter,
-              topK: args.topK,
+              topK: args.topK ?? cfg.budgets.search_default_top_k,
+              maxCardRefs: cfg.budgets.search_card_max_refs,
               includeHistory: args.includeHistory,
               includeRaw: args.includeRaw,
               hotWindowDays: cfg.loop.hot_window_days,
@@ -627,7 +648,7 @@ export async function runCli(
           });
 
           if (args.json) {
-            io.stdout(JSON.stringify(result, null, 2));
+            io.stdout(JSON.stringify(result));
           } else {
             io.stdout(result.notice);
             if (result.hits.length === 0) {
@@ -652,15 +673,23 @@ export async function runCli(
       case "read": {
         const target = args.positionals[0]?.trim();
         if (!target) {
-          io.stderr("Usage: zhi read <id|uri|path>");
+          io.stderr("Usage: zhi read <id|uri|path> [--section <heading>] [--offset-chars N] [--max-tokens N] [--full]");
           return 1;
         }
+        const cfg = await store.getConfig();
         const idx = ZhiIndex.openForStore(store);
         try {
           if (idx.stats().documents === 0 && (await store.isInitialized())) {
             await idx.reindex(store);
           }
-          const doc = idx.readDocument(target);
+          const doc = idx.readDocument(target, {
+            maxTokens: args.full
+              ? undefined
+              : (args.maxTokens ?? cfg.budgets.read_default_max_tokens),
+            offsetChars: args.offsetChars,
+            section: args.section,
+            encoding: cfg.budgets.token_encoding,
+          });
           if (!doc) {
             io.stderr(`Document not found: ${target}`);
             return 1;
@@ -668,11 +697,11 @@ export async function runCli(
           await recordAudit(store, {
             action: "read",
             harness: args.harness ?? "cli",
-            summary: `read ${doc.path}`,
+            summary: `read ${doc.path}${doc.truncated ? ` (truncated ${doc.returnedTokens}/${doc.totalTokens}t)` : ""}`,
             refs: [doc.id],
           });
           if (args.json) {
-            io.stdout(JSON.stringify(doc, null, 2));
+            io.stdout(JSON.stringify(doc));
           } else {
             io.stdout(`# ${doc.title}`);
             io.stdout(`id=${doc.id} uri=${doc.uri} scope=${doc.scope} kind=${doc.kind} status=${doc.status}`);
@@ -680,6 +709,16 @@ export async function runCli(
             if (doc.outgoingLinks.length > 0) io.stdout(`links=${doc.outgoingLinks.join(", ")}`);
             io.stdout("");
             io.stdout(doc.body);
+            if (doc.truncationNotice) {
+              io.stdout("");
+              io.stdout(`[zhi read] ${doc.truncationNotice}`);
+              if (doc.outline.length > 0) {
+                io.stdout("Outline:");
+                for (const o of doc.outline) {
+                  io.stdout(`  ${"#".repeat(o.level)} ${o.heading} (offset=${o.offsetChars}, ~${o.tokens}t)`);
+                }
+              }
+            }
           }
           return 0;
         } finally {
@@ -793,6 +832,72 @@ export async function runCli(
             io.stdout(JSON.stringify(res, null, 2));
           } else if (res.found) {
             io.stdout(`${res.mode === "deleted" ? "Deleted" : "Retired"}: ${res.path}`);
+          } else {
+            io.stderr(`Not found: ${target}`);
+          }
+          return res.found ? 0 : 1;
+        } finally {
+          idx.close();
+        }
+      }
+
+      case "restore": {
+        const target = args.positionals[0]?.trim();
+        if (!target) {
+          io.stderr("Usage: zhi restore <id|uri|path>");
+          return 1;
+        }
+        const cfg = await store.getConfig();
+        const embedder = cfg.models.embed
+          ? createEmbeddingProvider(cfg.models.embed)
+          : undefined;
+        const idx = ZhiIndex.openForStore(store);
+        try {
+          const res = await restoreItem(store, idx, target, { embedder });
+          if (args.json) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else if (res.found) {
+            io.stdout(
+              res.restored
+                ? `Restored: ${res.path} (${res.previousStatus} -> active)`
+                : `Already active: ${res.path}`,
+            );
+          } else {
+            io.stderr(`Not found: ${target}`);
+          }
+          return res.found ? 0 : 1;
+        } finally {
+          idx.close();
+        }
+      }
+
+      case "compact": {
+        const target = args.positionals[0]?.trim();
+        const compactedBody =
+          args.text?.trim() || (io.readStdin ? (await io.readStdin()).trim() : "");
+        if (!target || !compactedBody) {
+          io.stderr("Usage: zhi compact <id|uri|path> --text <compacted-markdown>");
+          return 1;
+        }
+        const cfg = await store.getConfig();
+        const embedder = cfg.models.embed
+          ? createEmbeddingProvider(cfg.models.embed)
+          : undefined;
+        const idx = ZhiIndex.openForStore(store);
+        try {
+          const res = await compactDocumentWithArchive(
+            store,
+            idx,
+            target,
+            compactedBody,
+            { author: "human", embedder },
+          );
+          if (args.json) {
+            io.stdout(JSON.stringify(res, null, 2));
+          } else if (res.found) {
+            io.stdout(
+              `Compacted ${res.path}: ${res.previousTokens} -> ${res.compactedTokens} tokens (original archived at raw:${res.archiveRawId})`,
+            );
           } else {
             io.stderr(`Not found: ${target}`);
           }

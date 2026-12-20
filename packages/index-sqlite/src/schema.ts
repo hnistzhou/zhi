@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 
-export const INDEX_SCHEMA_VERSION = 2;
+export const INDEX_SCHEMA_VERSION = 3;
 
 export function initializeSchema(db: Database): void {
   db.exec(`
@@ -22,6 +22,7 @@ export function initializeSchema(db: Database): void {
       status TEXT NOT NULL,
       pinned INTEGER NOT NULL DEFAULT 0,
       ttl_days INTEGER,
+      task_state TEXT,
       title TEXT NOT NULL,
       summary TEXT NOT NULL,
       body TEXT NOT NULL,
@@ -37,6 +38,7 @@ export function initializeSchema(db: Database): void {
     CREATE INDEX IF NOT EXISTS idx_documents_scope ON documents(scope);
     CREATE INDEX IF NOT EXISTS idx_documents_kind ON documents(kind);
     CREATE INDEX IF NOT EXISTS idx_documents_status ON documents(status);
+    CREATE INDEX IF NOT EXISTS idx_documents_status_kind ON documents(status, kind);
     CREATE INDEX IF NOT EXISTS idx_documents_uri ON documents(uri);
 
     CREATE TABLE IF NOT EXISTS chunks (
@@ -87,6 +89,14 @@ export function initializeSchema(db: Database): void {
       last_recalled_at TEXT
     );
   `);
+
+  // Non-destructive migration for existing v2 SQLite indexes missing task_state
+  const cols = db
+    .query("PRAGMA table_info(documents)")
+    .all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === "task_state")) {
+    db.exec("ALTER TABLE documents ADD COLUMN task_state TEXT");
+  }
 
   db.query(
     "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",

@@ -283,7 +283,8 @@ describe("Consolidation, Provenance Gate, TTL Decay, and Lint", () => {
         text: "Adopted Intl.Segmenter for zero-dependency Chinese BM25.",
       });
 
-      // Plant an old expired working/active.md (30 days old with ttl_days=14)
+      // Plant an old working/active.md (ongoing active items must NEVER auto-retire by age when active_auto_retire=false)
+      // plus an old >30d working/daily file that SHOULD soft-archive and be restorable.
       const oldTime = new Date("2026-11-01T00:00:00Z");
       const activeSnap = await store.storage.read("working/active.md");
       const activeDoc = parseMarkdownDocument(activeSnap!.content);
@@ -294,9 +295,26 @@ describe("Consolidation, Provenance Gate, TTL Decay, and Lint", () => {
           frontmatter: {
             ...activeDoc.frontmatter,
             ttl_days: 14,
+            task_state: "ongoing",
             pinned: false,
           },
-          body: "# Active Focus\n\n- Old November focus",
+          body: "# Active Focus\n\n- Ongoing November focus",
+        },
+        oldTime,
+      );
+      await writeDocumentAsAi(
+        store.storage,
+        "working/daily/2026-11-01.md",
+        {
+          frontmatter: {
+            ...activeDoc.frontmatter,
+            id: "01KWB3AES5PE41V75RKCJVHN99",
+            uri: "zhi://working/daily/2026-11-01",
+            kind: "daily",
+            ttl_days: null,
+            pinned: false,
+          },
+          body: "# Daily Summary (2026-11-01)\n\n- Old November daily log",
         },
         oldTime,
       );
@@ -344,7 +362,10 @@ describe("Consolidation, Provenance Gate, TTL Decay, and Lint", () => {
       );
       expect(report.writtenPaths.some((p) => p.startsWith("wiki/"))).toBe(false);
       expect(report.rejectedUnprovenanced).toBe(1);
-      expect(report.retiredExpired).toContain("working/active.md");
+      // Ongoing active items are NEVER auto-retired by age when lifecycle.active_auto_retire=false
+      expect(report.retiredExpired).not.toContain("working/active.md");
+      // Historical daily > 30d IS soft-archived (and reversible via restoreItem)
+      expect(report.retiredExpired).toContain("working/daily/2026-11-01.md");
 
       // Lint should catch the broken [[missing-link]] wikilink
       const lint = await lintStore(store, new Date("2026-12-18T10:00:00Z"));

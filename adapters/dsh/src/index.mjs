@@ -257,14 +257,19 @@ export function apply(ctx, config = {}) {
           type: "boolean",
           description: "Include superseded or retired historical items",
         },
+        include_raw: {
+          type: "boolean",
+          description: "Include raw ingested source chunks",
+        },
       },
       output: textOutput,
-      async execute({ query, scope, kind, top_k, include_history }) {
+      async execute({ query, scope, kind, top_k, include_history, include_raw }) {
         const args = ["search", query, "--harness", "dsh", "--json"];
         if (scope) args.push("--scope", scope);
         if (kind) args.push("--kind", kind);
         if (top_k) args.push("--top-k", String(top_k));
         if (include_history) args.push("--history");
+        if (include_raw) args.push("--raw");
         return runZhiCli(args, config);
       },
     }),
@@ -274,17 +279,33 @@ export function apply(ctx, config = {}) {
     wrapTool({
       name: "zhi_read",
       description:
-        "Read the full Markdown content, provenance sources, and graph links of a zhi memory, wiki page, or raw source.",
+        "Read a zhi memory, wiki page, or raw source progressively. Long documents return a bounded slice plus a heading outline; pass section or offset_chars to read specific parts.",
       parameters: {
         target: {
           type: "string",
           description: "ULID, zhi:// URI, raw:<id>, or logical path",
           required: true,
         },
+        section: {
+          type: "string",
+          description: "Optional heading name from outline to read a specific section",
+        },
+        offset_chars: {
+          type: "integer",
+          description: "Optional character offset for paginated continuation",
+        },
+        max_tokens: {
+          type: "integer",
+          description: "Optional token limit override",
+        },
       },
       output: textOutput,
-      async execute({ target }) {
-        return runZhiCli(["read", target, "--json"], config);
+      async execute({ target, section, offset_chars, max_tokens }) {
+        const args = ["read", target, "--json"];
+        if (section) args.push("--section", String(section));
+        if (typeof offset_chars === "number") args.push("--offset-chars", String(offset_chars));
+        if (typeof max_tokens === "number") args.push("--max-tokens", String(max_tokens));
+        return runZhiCli(args, config);
       },
     }),
   );
@@ -380,8 +401,10 @@ export function apply(ctx, config = {}) {
         action: {
           type: "string",
           description:
-            "One of: status, doctor, audit, dashboard, pause, resume, consolidate_prepare, consolidate_apply (default: status)",
+            "One of: status, doctor, audit, dashboard, pause, resume, restore, compact, consolidate_prepare, consolidate_apply (default: status)",
         },
+        target: { type: "string", description: "Target id/uri/path for restore or compact" },
+        content: { type: "string", description: "Compacted Markdown body for action=compact" },
         reason: { type: "string", description: "Optional reason when pausing" },
         harness: {
           type: "string",
@@ -393,12 +416,24 @@ export function apply(ctx, config = {}) {
         },
       },
       output: textOutput,
-      async execute({ action = "status", reason, harness = "dsh", payload_json }) {
+      async execute({ action = "status", target, content, reason, harness = "dsh", payload_json }) {
         if (MAINTENANCE_STATUS_ACTIONS.has(action)) {
           turnHadMaintenanceCall = true;
         }
         if (action === "dashboard") {
           return runZhiCli(["dashboard", "--json"], config, { timeoutMs: 15000 });
+        }
+        if (action === "restore") {
+          if (!target) throw new Error("target is required for action=restore");
+          return runZhiCli(["restore", String(target), "--json"], config);
+        }
+        if (action === "compact") {
+          if (!target || !content) {
+            throw new Error("target and content are required for action=compact");
+          }
+          return runZhiCli(["compact", String(target), "--json"], config, {
+            stdin: String(content),
+          });
         }
         if (action === "consolidate_prepare") {
           return runZhiCli(

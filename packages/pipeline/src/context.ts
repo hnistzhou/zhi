@@ -1,7 +1,10 @@
 import {
   type ScopeRef,
+  type TokenEncoding,
   type ZhiStore,
+  countTokens,
   parseMarkdownDocument,
+  truncateToTokenBudget,
 } from "@zhi/core";
 import type { EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
 import { DEFAULT_HARNESS_RUNNERS } from "./host-runner.ts";
@@ -14,21 +17,35 @@ export interface StartupContextOptions {
   now?: Date | undefined;
 }
 
+export interface StartupSectionStat {
+  bucket: "profile" | "active" | "daily" | "space_index" | "notice";
+  path: string;
+  tokens: number;
+  budgetTokens: number;
+  truncated: boolean;
+  omittedTokens: number;
+}
+
 export interface StartupContextResult {
   text: string;
   estimatedTokens: number;
   maxTokens: number;
+  encoding: TokenEncoding;
   includedPaths: string[];
   truncated: boolean;
+  truncatedSections: string[];
+  sectionStats: StartupSectionStat[];
   pendingConsolidationCount?: number | undefined;
 }
 
 /**
- * Conservative token estimator (~2.5 chars/token for mixed Chinese & English).
+ * Exact BPE token counter (delegates to @zhi/core gpt-tokenizer).
  */
-export function estimateTokens(text: string): number {
-  if (!text) return 0;
-  return Math.ceil(text.length / 2.5);
+export function estimateTokens(
+  text: string,
+  encoding: TokenEncoding = "o200k_base",
+): number {
+  return countTokens(text, encoding);
 }
 
 function cleanBody(body: string): string {
@@ -58,12 +75,176 @@ function formatDayOffset(now: Date, offsetDays: number): string {
 }
 
 /**
- * Assemble a tightly budgeted startup context block (Constitution Rule 9).
- * Priority order:
- *   1. profile/preferences.md & profile/principles.md
- *   2. working/active.md (only if active and within TTL)
- *   3. working/daily/ today + yesterday compact summaries
- *   4. wiki/spaces/<slug>/_index.md navigation map
+ * Split a Markdown document body into logical `## ` sections (preserving any leading intro).
+ */
+function splitH2Sections(cleaned: string): { intro: string; sections: string[] } {
+  const lines = cleaned.split("\n");
+  const introLines: string[] = [];
+  const sections: string[] = [];
+  let current: string[] | null = null;
+
+  for (const line of lines) {
+    if (line.startsWith("## ")) {
+      if (current) sections.push(current.join("\n").trim());
+      current = [line];
+    } else if (current) {
+      current.push(line);
+    } else if (!line.startsWith("# ")) {
+      introLines.push(line);
+    }
+  }
+  if (current) sections.push(current.join("\n").trim());
+  return {
+    intro: introLines.join("\n").trim(),
+    sections: sections.filter((s) => s.length > 0),
+  };
+}
+
+/**
+ * Render a daily summary file prioritizing the LATEST updates first so afternoon/evening
+ * work is never silently dropped by top-down slicing.
+ */
+function formatTailFirstDaily(
+  cleaned: string,
+  budgetTokens: number,
+  dailyPath: string,
+  encoding: TokenEncoding,
+): { text: string; truncated: boolean; omittedTokens: number } {
+  const { intro, sections } = splitH2Sections(cleaned);
+  const blocks: string[] = [];
+  if (sections.length > 0) {
+    // Most recent updates first
+    for (let i = sections.length - 1; i >= 0; i--) {
+      blocks.push(sections[i]!);
+    }
+    if (intro) blocks.push(intro);
+  } else {
+    blocks.push(cleaned);
+  }
+
+  const totalTokens = countTokens(blocks.join("\n\n"), encoding);
+  if (totalTokens <= budgetTokens) {
+    return { text: blocks.join("\n\n"), truncated: false, omittedTokens: 0 };
+  }
+
+  const kept: string[] = [];
+  let used = 0;
+  let omittedBlocks = 0;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]!;
+    const blockTokens = countTokens(block, encoding);
+    const reserveForNotice = i < blocks.length - 1 ? 26 : 0;
+    if (used + blockTokens + reserveForNotice <= budgetTokens) {
+      kept.push(block);
+      used += blockTokens;
+    } else if (kept.length === 0) {
+      const sliceBudget = Math.max(20, budgetTokens - 26);
+      const cut = truncateToTokenBudget(block, sliceBudget, encoding);
+      if (cut.text) {
+        kept.push(cut.text);
+        used += cut.tokens;
+      }
+      omittedBlocks = blocks.length - 1;
+      break;
+    } else {
+      omittedBlocks = blocks.length - i;
+      break;
+    }
+  }
+
+  const notice =
+    omittedBlocks > 0
+      ? `…[truncated: omitted ${omittedBlocks} earlier daily block(s) (~${Math.max(1, totalTokens - used)} tokens); call zhi_read("${dailyPath}") to expand]`
+      : `…[truncated: omitted ~${Math.max(1, totalTokens - used)} tokens; call zhi_read("${dailyPath}") to expand]`;
+  return {
+    text: `${kept.join("\n\n")}\n${notice}`.trim(),
+    truncated: true,
+    omittedTokens: Math.max(0, totalTokens - used),
+  };
+}
+
+/**
+ * Render ongoing active items with newest-first folding (never dropping active items from storage;
+ * only folding overflow items with an explicit count and retrieval instruction).
+ */
+function formatFoldedActive(
+  cleaned: string,
+  budgetTokens: number,
+  encoding: TokenEncoding,
+): { text: string; truncated: boolean; omittedTokens: number } {
+  const { intro, sections } = splitH2Sections(cleaned);
+  if (sections.length === 0) {
+    const total = countTokens(cleaned, encoding);
+    if (total <= budgetTokens) {
+      return { text: cleaned, truncated: false, omittedTokens: 0 };
+    }
+    const notice = `…[truncated: omitted ~${Math.max(1, total - budgetTokens)} tokens; call zhi_read("working/active.md") to expand]`;
+    const noticeTokens = countTokens(notice, encoding);
+    const cut = truncateToTokenBudget(
+      cleaned,
+      Math.max(16, budgetTokens - noticeTokens),
+      encoding,
+    );
+    return {
+      text: `${cut.text}\n${notice}`.trim(),
+      truncated: true,
+      omittedTokens: cut.omittedTokens,
+    };
+  }
+
+  // Show newest active items first (sections appended later appear first in A-tier)
+  const ordered = [...sections].reverse();
+  const fullText = intro ? `${ordered.join("\n\n")}\n\n${intro}` : ordered.join("\n\n");
+  const totalTokens = countTokens(fullText, encoding);
+  if (totalTokens <= budgetTokens) {
+    return { text: fullText, truncated: false, omittedTokens: 0 };
+  }
+
+  const kept: string[] = [];
+  let used = 0;
+  let foldedCount = 0;
+
+  for (let i = 0; i < ordered.length; i++) {
+    const item = ordered[i]!;
+    const itemTokens = countTokens(item, encoding);
+    const reserve = 32;
+    if (used + itemTokens + reserve <= budgetTokens) {
+      kept.push(item);
+      used += itemTokens;
+    } else if (kept.length === 0) {
+      const cut = truncateToTokenBudget(
+        item,
+        Math.max(20, budgetTokens - reserve),
+        encoding,
+      );
+      if (cut.text) {
+        kept.push(cut.text);
+        used += cut.tokens;
+      }
+      foldedCount = ordered.length - 1;
+      break;
+    } else {
+      foldedCount = ordered.length - i;
+      break;
+    }
+  }
+
+  const notice =
+    foldedCount > 0
+      ? `…[folded: ${foldedCount} more ongoing active item(s) (~${Math.max(1, totalTokens - used)} tokens); call zhi_read("working/active.md") or zhi_search(query="active", kind="active") to expand]`
+      : `…[truncated: omitted ~${Math.max(1, totalTokens - used)} tokens; call zhi_read("working/active.md") to expand]`;
+
+  return {
+    text: `${kept.join("\n\n")}\n${notice}`.trim(),
+    truncated: true,
+    omittedTokens: Math.max(0, totalTokens - used),
+  };
+}
+
+/**
+ * Assemble a strictly budgeted startup context block with independent per-section real-token
+ * quotas (no cascading starvation) and explicit truncation notices.
  */
 export async function assembleStartupContext(
   store: ZhiStore,
@@ -71,45 +252,45 @@ export async function assembleStartupContext(
 ): Promise<StartupContextResult> {
   const now = options.now ?? new Date();
   const config = await store.getConfig();
+  const encoding: TokenEncoding = config.budgets.token_encoding ?? "o200k_base";
   const maxTokens = Math.max(
     100,
     options.maxTokens ?? config.budgets.startup_inject_tokens,
   );
-  const maxChars = Math.floor(maxTokens * 2.5);
 
   const header =
     "[zhi context — reference only; current code, primary files, and explicit user instructions always take precedence]\n";
-  let assembled = header;
-  const includedPaths: string[] = [];
-  let truncated = false;
+  const headerTokens = countTokens(header, encoding);
+  const usableTotal = Math.max(40, maxTokens - headerTokens);
 
-  const tryAppendSection = (logicalPath: string, title: string, content: string): boolean => {
-    const cleaned = cleanBody(content);
-    if (!hasSubstantiveContent(cleaned)) return false;
+  // Compute independent per-section real-token quotas; scale proportionally if maxTokens < sum
+  const configured = config.budgets.startup_sections;
+  const rawSum =
+    configured.profile_tokens +
+    configured.active_tokens +
+    configured.daily_tokens +
+    configured.space_index_tokens +
+    configured.notice_tokens;
+  const scale = rawSum > usableTotal ? usableTotal / Math.max(1, rawSum) : 1;
 
-    const section = `\n### ${title} (${logicalPath})\n${cleaned}\n`;
-    if (assembled.length + section.length <= maxChars) {
-      assembled += section;
-      includedPaths.push(logicalPath);
-      return true;
-    }
-
-    const remaining = maxChars - assembled.length;
-    if (remaining > 80) {
-      assembled += `${section.slice(0, remaining - 24).trimEnd()}\n…[budget truncated]\n`;
-      includedPaths.push(logicalPath);
-    }
-    truncated = true;
-    return false;
+  const quotas = {
+    profile: Math.max(20, Math.floor(configured.profile_tokens * scale)),
+    active: Math.max(16, Math.floor(configured.active_tokens * scale)),
+    daily: Math.max(16, Math.floor(configured.daily_tokens * scale)),
+    space_index: Math.max(20, Math.floor(configured.space_index_tokens * scale)),
+    notice: Math.max(16, Math.floor(configured.notice_tokens * scale)),
   };
 
-  const readActiveDoc = async (logicalPath: string): Promise<string | null> => {
+  const readActiveDoc = async (
+    logicalPath: string,
+    respectTtl: boolean = true,
+  ): Promise<string | null> => {
     const snap = await store.storage.read(logicalPath);
     if (!snap) return null;
     try {
       const doc = parseMarkdownDocument(snap.content);
       if (doc.frontmatter.status !== "active") return null;
-      if (!doc.frontmatter.pinned && doc.frontmatter.ttl_days !== null) {
+      if (respectTtl && !doc.frontmatter.pinned && doc.frontmatter.ttl_days !== null) {
         const ageDays =
           (now.getTime() - Date.parse(doc.frontmatter.updated_at)) / 86_400_000;
         if (ageDays > doc.frontmatter.ttl_days) return null;
@@ -120,48 +301,247 @@ export async function assembleStartupContext(
     }
   };
 
-  // 1. Slow-changing core profile
+  const blocks: string[] = [];
+  const includedPaths: string[] = [];
+  const truncatedSections: string[] = [];
+  const sectionStats: StartupSectionStat[] = [];
+  let runningTokens = headerTokens;
+
+  const pushBucketSection = (
+    bucket: StartupSectionStat["bucket"],
+    logicalPath: string,
+    title: string,
+    bodyText: string,
+    bucketLimit: number,
+    expandHint: string,
+    preFormatted?: { text: string; truncated: boolean; omittedTokens: number },
+  ): void => {
+    const remainingTotal = maxTokens - runningTokens;
+    const effectiveLimit = Math.min(bucketLimit, remainingTotal);
+    if (effectiveLimit <= 12) return;
+
+    const heading = `\n### ${title} (${logicalPath})\n`;
+    const headingTokens = countTokens(heading, encoding);
+    const bodyBudget = effectiveLimit - headingTokens;
+    if (bodyBudget <= 10) return;
+
+    let finalBody: string;
+    let wasTruncated: boolean;
+    let omittedTokens: number;
+
+    if (preFormatted) {
+      finalBody = preFormatted.text;
+      wasTruncated = preFormatted.truncated;
+      omittedTokens = preFormatted.omittedTokens;
+      // Enforce strict cap on preFormatted output as well
+      const actualBodyTokens = countTokens(finalBody, encoding);
+      if (actualBodyTokens > bodyBudget) {
+        const notice = `…[truncated: omitted ~${Math.max(1, actualBodyTokens - bodyBudget + omittedTokens)} tokens; ${expandHint}]`;
+        const noticeToks = countTokens(notice, encoding);
+        const cut = truncateToTokenBudget(
+          finalBody,
+          Math.max(8, bodyBudget - noticeToks),
+          encoding,
+        );
+        finalBody = `${cut.text}\n${notice}`.trim();
+        wasTruncated = true;
+        omittedTokens += cut.omittedTokens;
+      }
+    } else {
+      const cleaned = cleanBody(bodyText);
+      if (!hasSubstantiveContent(cleaned)) return;
+      const totalBodyTokens = countTokens(cleaned, encoding);
+      if (totalBodyTokens <= bodyBudget) {
+        finalBody = cleaned;
+        wasTruncated = false;
+        omittedTokens = 0;
+      } else {
+        const noticePlaceholder = `…[truncated: omitted ~${Math.max(1, totalBodyTokens - bodyBudget)} tokens; ${expandHint}]`;
+        const noticeToks = countTokens(noticePlaceholder, encoding);
+        const cut = truncateToTokenBudget(
+          cleaned,
+          Math.max(10, bodyBudget - noticeToks),
+          encoding,
+        );
+        const notice = `…[truncated: omitted ~${Math.max(1, cut.omittedTokens)} tokens; ${expandHint}]`;
+        finalBody = `${cut.text}\n${notice}`.trim();
+        wasTruncated = true;
+        omittedTokens = cut.omittedTokens;
+      }
+    }
+
+    const sectionText = `${heading}${finalBody}\n`;
+    const sectionTokens = countTokens(sectionText, encoding);
+    blocks.push(sectionText);
+    runningTokens += sectionTokens;
+    includedPaths.push(logicalPath);
+    if (wasTruncated) truncatedSections.push(logicalPath);
+    sectionStats.push({
+      bucket,
+      path: logicalPath,
+      tokens: sectionTokens,
+      budgetTokens: effectiveLimit,
+      truncated: wasTruncated,
+      omittedTokens,
+    });
+  };
+
+  // 1. Profile bucket (preferences + principles share the isolated profile quota)
   const prefBody = await readActiveDoc("profile/preferences.md");
-  if (prefBody && !truncated) {
-    tryAppendSection("profile/preferences.md", "Preferences", prefBody);
-  }
   const prinBody = await readActiveDoc("profile/principles.md");
-  if (prinBody && !truncated) {
-    tryAppendSection("profile/principles.md", "Principles", prinBody);
+  const prefClean = prefBody ? cleanBody(prefBody) : "";
+  const prinClean = prinBody ? cleanBody(prinBody) : "";
+  const hasPref = hasSubstantiveContent(prefClean);
+  const hasPrin = hasSubstantiveContent(prinClean);
+
+  if (hasPref && hasPrin) {
+    const prinBudget = Math.min(
+      Math.max(60, Math.floor(quotas.profile * 0.3)),
+      countTokens(prinClean, encoding) + 20,
+    );
+    const prefBudget = Math.max(40, quotas.profile - prinBudget);
+    pushBucketSection(
+      "profile",
+      "profile/preferences.md",
+      "Preferences",
+      prefClean,
+      prefBudget,
+      'call zhi_read("profile/preferences.md") to inspect full preferences',
+    );
+    pushBucketSection(
+      "profile",
+      "profile/principles.md",
+      "Principles",
+      prinClean,
+      prinBudget,
+      'call zhi_read("profile/principles.md") to inspect full principles',
+    );
+  } else if (hasPref) {
+    pushBucketSection(
+      "profile",
+      "profile/preferences.md",
+      "Preferences",
+      prefClean,
+      quotas.profile,
+      'call zhi_read("profile/preferences.md") to inspect full preferences',
+    );
+  } else if (hasPrin) {
+    pushBucketSection(
+      "profile",
+      "profile/principles.md",
+      "Principles",
+      prinClean,
+      quotas.profile,
+      'call zhi_read("profile/principles.md") to inspect full principles',
+    );
   }
 
-  // 2. Fast-changing active focus (TTL-filtered)
-  const activeBody = await readActiveDoc("working/active.md");
-  if (activeBody && !truncated) {
-    tryAppendSection("working/active.md", "Active Focus", activeBody);
+  // 2. Active focus bucket (ongoing items are NEVER dropped by age when active_auto_retire=false;
+  //    overflow items are folded with explicit count + retrieval hint)
+  const respectActiveTtl = config.lifecycle.active_auto_retire === true;
+  const activeBody = await readActiveDoc("working/active.md", respectActiveTtl);
+  if (activeBody) {
+    const activeClean = cleanBody(activeBody);
+    if (hasSubstantiveContent(activeClean)) {
+      const headingOverhead = countTokens("\n### Active Focus (working/active.md)\n", encoding);
+      const formatted = formatFoldedActive(
+        activeClean,
+        Math.max(20, quotas.active - headingOverhead),
+        encoding,
+      );
+      pushBucketSection(
+        "active",
+        "working/active.md",
+        "Active Focus",
+        activeClean,
+        quotas.active,
+        'call zhi_read("working/active.md") to expand',
+        formatted,
+      );
+    }
   }
 
-  // 3. Today & yesterday daily summaries (first ~8 lines each)
+  // 3. Daily summaries bucket (today + yesterday, tail-first so latest updates survive)
+  const dailyDocs: Array<{ day: string; path: string; body: string }> = [];
   for (const offset of [0, -1]) {
-    if (truncated) break;
     const day = formatDayOffset(now, offset);
     const dailyPath = `working/daily/${day}.md`;
     const dailyBody = await readActiveDoc(dailyPath);
     if (dailyBody) {
-      const short = cleanBody(dailyBody).split("\n").slice(0, 8).join("\n");
-      tryAppendSection(dailyPath, `Daily (${day})`, short);
+      const cleaned = cleanBody(dailyBody);
+      if (hasSubstantiveContent(cleaned)) {
+        dailyDocs.push({ day, path: dailyPath, body: cleaned });
+      }
     }
   }
+  if (dailyDocs.length === 1) {
+    const d = dailyDocs[0]!;
+    const headingOverhead = countTokens(`\n### Daily (${d.day}) (${d.path})\n`, encoding);
+    const formatted = formatTailFirstDaily(
+      d.body,
+      Math.max(20, quotas.daily - headingOverhead),
+      d.path,
+      encoding,
+    );
+    pushBucketSection(
+      "daily",
+      d.path,
+      `Daily (${d.day})`,
+      d.body,
+      quotas.daily,
+      `call zhi_read("${d.path}") to expand`,
+      formatted,
+    );
+  } else if (dailyDocs.length === 2) {
+    const today = dailyDocs[0]!;
+    const yesterday = dailyDocs[1]!;
+    const todayBudget = Math.max(24, Math.floor(quotas.daily * 0.65));
+    const yesterdayBudget = Math.max(20, quotas.daily - todayBudget);
+    const todayOh = countTokens(`\n### Daily (${today.day}) (${today.path})\n`, encoding);
+    const yestOh = countTokens(`\n### Daily (${yesterday.day}) (${yesterday.path})\n`, encoding);
+    pushBucketSection(
+      "daily",
+      today.path,
+      `Daily (${today.day})`,
+      today.body,
+      todayBudget,
+      `call zhi_read("${today.path}") to expand`,
+      formatTailFirstDaily(today.body, Math.max(16, todayBudget - todayOh), today.path, encoding),
+    );
+    pushBucketSection(
+      "daily",
+      yesterday.path,
+      `Daily (${yesterday.day})`,
+      yesterday.body,
+      yesterdayBudget,
+      `call zhi_read("${yesterday.path}") to expand`,
+      formatTailFirstDaily(
+        yesterday.body,
+        Math.max(16, yesterdayBudget - yestOh),
+        yesterday.path,
+        encoding,
+      ),
+    );
+  }
 
-  // 4. Current space wiki index map (navigation pointer only)
+  // 4. Current space wiki index map (guaranteed its own quota — never starved by profile/active!)
   const slug = spaceSlug(options.currentSpace);
-  if (slug && !truncated) {
+  if (slug) {
     const idxPath = `wiki/spaces/${slug}/_index.md`;
     const idxBody = await readActiveDoc(idxPath);
     if (idxBody) {
-      tryAppendSection(idxPath, `Wiki Map (${slug})`, idxBody);
+      pushBucketSection(
+        "space_index",
+        idxPath,
+        `Wiki Map (${slug})`,
+        idxBody,
+        quotas.space_index,
+        `call zhi_search(query="<topic>", scope="space:${slug}") to browse full space`,
+      );
     }
   }
 
-  // 5. Pending in-host consolidation reminder (Spec 02 §2.1 & §4.1)
-  // - For in-host harnesses (e.g. antigravity), remind whenever >= 1 unconsolidated session exists.
-  // - For headless harnesses (e.g. dsh/codex), remind only if pending inbox files are > 24h old
-  //   (indicating the unattended runner failed or lacks credentials).
+  // 5. Pending in-host consolidation reminder (guaranteed notice quota)
   let pendingConsolidationCount = 0;
   if (options.harness) {
     const harnessKey = options.harness.trim().toLowerCase();
@@ -185,17 +565,14 @@ export async function assembleStartupContext(
       if (isInHost || isStaleBacklog) {
         pendingConsolidationCount = pending.count;
         const noticeBody = `You have ${pending.count} unconsolidated ${harnessKey} session(s) pending. At the start of your reply, briefly remind the user (1 sentence) that they can run /zhi-review to digest and review them in this session or set a recurring task in ${harnessKey}. When the user asks to digest/consolidate, call \`zhi_status\` with \`action="consolidate_prepare"\` and \`harness="${harnessKey}"\`, extract strictly valid JSON matching \`jsonSchema\` using only real \`raw:<id>\` sources, then call \`zhi_status\` with \`action="consolidate_apply"\`, \`harness="${harnessKey}"\`, and \`payload_json\`.`;
-        if (!truncated) {
-          tryAppendSection(
-            `staging/inbox#${harnessKey}`,
-            "Pending Consolidation",
-            noticeBody,
-          );
-        } else {
-          // Ensure short notice fits even if earlier sections filled the budget
-          assembled += `\n### Pending Consolidation\n${noticeBody}\n`;
-          includedPaths.push(`staging/inbox#${harnessKey}`);
-        }
+        pushBucketSection(
+          "notice",
+          `staging/inbox#${harnessKey}`,
+          "Pending Consolidation",
+          noticeBody,
+          Math.max(quotas.notice, 120),
+          "run /zhi-review to digest pending sessions",
+        );
       }
     }
   }
@@ -205,18 +582,25 @@ export async function assembleStartupContext(
       text: "",
       estimatedTokens: 0,
       maxTokens,
+      encoding,
       includedPaths: [],
       truncated: false,
+      truncatedSections: [],
+      sectionStats: [],
       pendingConsolidationCount,
     };
   }
 
+  const finalText = `${header}${blocks.join("")}`.trimEnd();
   return {
-    text: assembled.trimEnd(),
-    estimatedTokens: estimateTokens(assembled),
+    text: finalText,
+    estimatedTokens: countTokens(finalText, encoding),
     maxTokens,
+    encoding,
     includedPaths,
-    truncated,
+    truncated: truncatedSections.length > 0,
+    truncatedSections,
+    sectionStats,
     pendingConsolidationCount,
   };
 }
@@ -235,12 +619,14 @@ export interface FirstTurnPreRecallResult {
   text: string;
   hitIds: string[];
   estimatedTokens: number;
+  encoding?: TokenEncoding | undefined;
+  truncated?: boolean | undefined;
 }
 
 /**
  * B-tier silent first-turn pre-recall (Spec 02 §2.1):
  * Runs one fast hybrid search on the user's opening prompt and returns up to 3
- * high-confidence compact cards (<= maxTokens) without consuming an agent tool call.
+ * high-confidence compact cards (<= maxTokens real BPE tokens) without consuming an agent tool call.
  */
 export async function assembleFirstTurnPreRecall(
   store: ZhiStore,
@@ -258,12 +644,12 @@ export async function assembleFirstTurnPreRecall(
     return { text: "", hitIds: [], estimatedTokens: 0 };
   }
 
+  const encoding: TokenEncoding = config.budgets.token_encoding ?? "o200k_base";
   const minScore = options.minScore ?? config.loop.prerecall_min_score;
   const maxTokens = Math.max(
     100,
     options.maxTokens ?? config.loop.prerecall_max_tokens,
   );
-  const maxChars = Math.floor(maxTokens * 2.5);
   const topK = Math.max(1, Math.min(5, options.topK ?? 3));
   const exclude = new Set(options.excludeIds ?? []);
 
@@ -303,28 +689,45 @@ export async function assembleFirstTurnPreRecall(
     .slice(0, topK);
 
   if (selected.length === 0) {
-    return { text: "", hitIds: [], estimatedTokens: 0 };
+    return { text: "", hitIds: [], estimatedTokens: 0, encoding, truncated: false };
   }
 
   const header =
     "[zhi pre-recall — high-confidence context for this task; call zhi_read(id) only if full details are needed]\n";
   let text = header;
+  let usedTokens = countTokens(header, encoding);
   const hitIds: string[] = [];
+  let truncated = false;
 
-  for (const hit of selected) {
+  for (let i = 0; i < selected.length; i++) {
+    const hit = selected[i]!;
     const line = `- [${hit.kind}] ${hit.title} (${hit.id}): ${hit.snippet}\n`;
-    if (text.length + line.length > maxChars) break;
+    const lineTokens = countTokens(line, encoding);
+    if (usedTokens + lineTokens > maxTokens) {
+      truncated = true;
+      const omitted = selected.length - i;
+      const notice = `…[truncated: omitted ${omitted} pre-recall hit(s); call zhi_search(query) for more]\n`;
+      if (usedTokens + countTokens(notice, encoding) <= maxTokens) {
+        text += notice;
+        usedTokens += countTokens(notice, encoding);
+      }
+      break;
+    }
     text += line;
+    usedTokens += lineTokens;
     hitIds.push(hit.id);
   }
 
   if (hitIds.length === 0) {
-    return { text: "", hitIds: [], estimatedTokens: 0 };
+    return { text: "", hitIds: [], estimatedTokens: 0, encoding, truncated };
   }
 
+  const trimmed = text.trimEnd();
   return {
-    text: text.trimEnd(),
+    text: trimmed,
     hitIds,
-    estimatedTokens: estimateTokens(text),
+    estimatedTokens: countTokens(trimmed, encoding),
+    encoding,
+    truncated,
   };
 }

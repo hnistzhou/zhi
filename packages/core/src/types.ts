@@ -23,6 +23,10 @@ export const DOCUMENT_STATUSES = [
 
 export type DocumentStatus = (typeof DOCUMENT_STATUSES)[number];
 
+export type TokenEncoding = "o200k_base" | "cl100k_base";
+
+export type TaskState = "ongoing" | "completed";
+
 export type ScopeRef = "personal" | `space:${string}` | `session:${string}`;
 
 export interface DocumentFrontmatter {
@@ -33,6 +37,7 @@ export interface DocumentFrontmatter {
   status: DocumentStatus;
   pinned: boolean;
   ttl_days: number | null;
+  task_state?: TaskState | null | undefined;
   supersedes: string[];
   superseded_by: string | null;
   sources: string[];
@@ -88,6 +93,28 @@ export interface LoopConfig {
   index_hot_limit: number;
 }
 
+export interface StartupSectionBudgets {
+  profile_tokens: number;
+  active_tokens: number;
+  daily_tokens: number;
+  space_index_tokens: number;
+  notice_tokens: number;
+}
+
+export interface CompactionTriggersConfig {
+  preferences_warn_tokens: number;
+  wiki_page_warn_tokens: number;
+  wiki_page_warn_updates: number;
+}
+
+export interface LifecycleConfig {
+  active_auto_retire: boolean;
+  completed_task_archive_days: number;
+  daily_archive_days: number;
+  wiki_orphan_archive_days: number;
+  compaction_triggers: CompactionTriggersConfig;
+}
+
 export interface ZhiConfig {
   schema_version: number;
   models: {
@@ -96,14 +123,19 @@ export interface ZhiConfig {
     embed: ModelEndpointConfig | null;
   };
   budgets: {
+    token_encoding: TokenEncoding;
     startup_inject_tokens: number;
+    startup_sections: StartupSectionBudgets;
     search_default_top_k: number;
+    search_card_max_refs: number;
+    read_default_max_tokens: number;
     active_default_ttl_days: number;
   };
   capture: {
     enabled: boolean;
   };
   loop: LoopConfig;
+  lifecycle: LifecycleConfig;
   spaces?: string[] | undefined;
 }
 

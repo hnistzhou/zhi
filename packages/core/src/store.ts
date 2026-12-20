@@ -27,8 +27,18 @@ export const DEFAULT_CONFIG: ZhiConfig = {
     embed: null,
   },
   budgets: {
-    startup_inject_tokens: 1500,
-    search_default_top_k: 8,
+    token_encoding: "o200k_base",
+    startup_inject_tokens: 2200,
+    startup_sections: {
+      profile_tokens: 800,
+      active_tokens: 350,
+      daily_tokens: 350,
+      space_index_tokens: 500,
+      notice_tokens: 120,
+    },
+    search_default_top_k: 6,
+    search_card_max_refs: 5,
+    read_default_max_tokens: 2500,
     active_default_ttl_days: 14,
   },
   capture: {
@@ -44,7 +54,18 @@ export const DEFAULT_CONFIG: ZhiConfig = {
     weekly_day: 0,
     hot_window_days: 90,
     cold_retire_days: 365,
-    index_hot_limit: 20,
+    index_hot_limit: 15,
+  },
+  lifecycle: {
+    active_auto_retire: false,
+    completed_task_archive_days: 90,
+    daily_archive_days: 30,
+    wiki_orphan_archive_days: 365,
+    compaction_triggers: {
+      preferences_warn_tokens: 800,
+      wiki_page_warn_tokens: 3500,
+      wiki_page_warn_updates: 5,
+    },
   },
 };
 
@@ -372,12 +393,39 @@ export class ZhiStore {
         embed: parsed.models?.embed ?? null,
       },
       budgets: {
+        token_encoding:
+          parsed.budgets?.token_encoding === "cl100k_base"
+            ? "cl100k_base"
+            : DEFAULT_CONFIG.budgets.token_encoding,
         startup_inject_tokens:
           parsed.budgets?.startup_inject_tokens ??
           DEFAULT_CONFIG.budgets.startup_inject_tokens,
+        startup_sections: {
+          profile_tokens:
+            parsed.budgets?.startup_sections?.profile_tokens ??
+            DEFAULT_CONFIG.budgets.startup_sections.profile_tokens,
+          active_tokens:
+            parsed.budgets?.startup_sections?.active_tokens ??
+            DEFAULT_CONFIG.budgets.startup_sections.active_tokens,
+          daily_tokens:
+            parsed.budgets?.startup_sections?.daily_tokens ??
+            DEFAULT_CONFIG.budgets.startup_sections.daily_tokens,
+          space_index_tokens:
+            parsed.budgets?.startup_sections?.space_index_tokens ??
+            DEFAULT_CONFIG.budgets.startup_sections.space_index_tokens,
+          notice_tokens:
+            parsed.budgets?.startup_sections?.notice_tokens ??
+            DEFAULT_CONFIG.budgets.startup_sections.notice_tokens,
+        },
         search_default_top_k:
           parsed.budgets?.search_default_top_k ??
           DEFAULT_CONFIG.budgets.search_default_top_k,
+        search_card_max_refs:
+          parsed.budgets?.search_card_max_refs ??
+          DEFAULT_CONFIG.budgets.search_card_max_refs,
+        read_default_max_tokens:
+          parsed.budgets?.read_default_max_tokens ??
+          DEFAULT_CONFIG.budgets.read_default_max_tokens,
         active_default_ttl_days:
           parsed.budgets?.active_default_ttl_days ??
           DEFAULT_CONFIG.budgets.active_default_ttl_days,
@@ -409,6 +457,32 @@ export class ZhiStore {
           parsed.loop?.cold_retire_days ?? DEFAULT_CONFIG.loop.cold_retire_days,
         index_hot_limit:
           parsed.loop?.index_hot_limit ?? DEFAULT_CONFIG.loop.index_hot_limit,
+      },
+      lifecycle: {
+        active_auto_retire:
+          parsed.lifecycle?.active_auto_retire ??
+          DEFAULT_CONFIG.lifecycle.active_auto_retire,
+        completed_task_archive_days:
+          parsed.lifecycle?.completed_task_archive_days ??
+          DEFAULT_CONFIG.lifecycle.completed_task_archive_days,
+        daily_archive_days:
+          parsed.lifecycle?.daily_archive_days ??
+          DEFAULT_CONFIG.lifecycle.daily_archive_days,
+        wiki_orphan_archive_days:
+          parsed.lifecycle?.wiki_orphan_archive_days ??
+          parsed.loop?.cold_retire_days ??
+          DEFAULT_CONFIG.lifecycle.wiki_orphan_archive_days,
+        compaction_triggers: {
+          preferences_warn_tokens:
+            parsed.lifecycle?.compaction_triggers?.preferences_warn_tokens ??
+            DEFAULT_CONFIG.lifecycle.compaction_triggers.preferences_warn_tokens,
+          wiki_page_warn_tokens:
+            parsed.lifecycle?.compaction_triggers?.wiki_page_warn_tokens ??
+            DEFAULT_CONFIG.lifecycle.compaction_triggers.wiki_page_warn_tokens,
+          wiki_page_warn_updates:
+            parsed.lifecycle?.compaction_triggers?.wiki_page_warn_updates ??
+            DEFAULT_CONFIG.lifecycle.compaction_triggers.wiki_page_warn_updates,
+        },
       },
       ...(Array.isArray(parsed.spaces) ? { spaces: parsed.spaces.map(String) } : {}),
     };

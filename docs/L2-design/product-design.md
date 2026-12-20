@@ -42,9 +42,9 @@
 
 | 档位 | 提供内容 | 时机 | 预算与体验边界 |
 | :--- | :--- | :--- | :--- |
-| **A. 启动强制注入**（底盘） | ① `profile/preferences.md` + `principles.md`<br>② `working/active.md`（未过期项）<br>③ 今天 + 昨天 `working/daily/` 精简摘要<br>④ 当前空间 `wiki/spaces/<slug>/_index.md` 的**热集纯标题目录**（最多 Top-20，超出折叠为历史计数）<br>⑤ 当前宿主若有待沉淀的积压会话（如 `in-host` 宿主），附 1 行精简提醒 | 新会话启动 / Compaction 后自动注入系统上下文 | 硬上限 `≤ 1500 tokens`；只给热集目录不灌正文，防止 Prompt 膨胀 |
-| **B. 首轮静默预召回**（兜底） | 在**热集**内用用户首条实质任务消息做一次极快（`< 400ms`）混合检索，仅取超过高置信阈值的 Top-3 摘要卡片 | 首轮静默注入，**不消耗 Agent 工具调用** | 硬上限 `≤ 600 tokens`；严格限热集、低置信不注入、同会话 ID 去重 |
-| **C. 任务中按需调工具** | **全量活跃知识库**检索（热知识优先排序、冷知识轻度降权但仍可命中）+ 按需展开完整 Wiki 页、历史演进链与原文出处 | 仅在命中下方明确触发点时由 Agent 调用 | 受 `top_k`（默认 8）封顶，渐进披露；显式 `include_history: true` 可查已退休/替代历史 |
+| **A. 启动强制注入**（底盘） | ① `profile/preferences.md` + `principles.md`（独立配额 `≤ 800t`）<br>② `working/active.md`（进行中活跃事项，独立配额 `≤ 350t`，超限折叠并明示总数，**不因年龄或数量硬退**）<br>③ 今天 + 昨天 `working/daily/`（独立配额 `≤ 350t`，**尾部最新优先**）<br>④ 当前空间 `wiki/spaces/<slug>/_index.md` 热集纯标题目录（最多 Top-15，独立配额 `≤ 500t`，**永不被前层饿死**）<br>⑤ 待沉淀积压提醒（独立配额 `≤ 120t`） | 新会话启动 / Compaction 后自动注入系统上下文 | 按真实 BPE token（默认 `o200k_base`）硬上限 `≤ 2200 tokens`；各分区独立配额、互不挤占，任何截断均输出显式截断提示与展开指令 |
+| **B. 首轮静默预召回**（兜底） | 在**热集**（含 `pinned`、90 天内活跃/召回、以及 `task_state: ongoing` 进行中任务）内做一次混合检索，仅取超过高置信阈值的 Top-3 摘要卡片 | 首轮静默注入，**不消耗 Agent 工具调用** | 按真实 BPE token 硬上限 `≤ 600 tokens`；SQL 层预过滤归档与 `raw`，低置信不注入、超限显式提示 |
+| **C. 任务中按需调工具** | **全量活跃知识库**检索（紧凑卡片默认 `top_k=6`，引用数组截断附总数）+ **渐进式 `zhi_read`**（默认 `≤ 2500t` 软上限 + 全文标题大纲 `outline`，支持按 `section` 或 `offset_chars` 分页续读） | 仅在命中下方明确触发点时由 Agent 调用 | 归档历史与 `raw` 默认不进向量扫描集，仅在显式 `include_history: true` / `include_raw: true` 时作为最后兜底召回 |
 
 ### 3.2 运行时工具触发边界
 
@@ -107,11 +107,11 @@
   - **B 档首轮预召回**：严格仅搜热集；
   - **C 档主动 `zhi_search`**：**搜索全量活跃库**（避免锁死低频高价值排障/决策），排序上热知识优先于冷知识，受 `top_k` 截断不爆 Prompt。
 
-### 6.2 C 档四层软淘汰闭环（不删物理原文件）
-1. **强时效到期淘汰**：带 `ttl_days` 的条目（如 `active`）到期自动标 `status: retired`，立刻退出默认检索。
-2. **演进替代淘汰**：新结论推翻旧结论时建立 `supersedes`，旧页标 `status: superseded`，立刻退出默认检索。
-3. **源头防碎片 + 周期合并**：主动摄入巩固时注入同空间已有页面清单，**优先更新已有页面（Update-in-Place）而非新建碎片页**；巡检用向量相似度（`cosine > 0.88`）识别疑似重复页对，经 `/zhi-review` 合并后旧碎片标 `superseded`。
-4. **长期孤立冷页软退休**：对 `pinned: false`、超过 **365 天** 0 召回且无其他活跃页 `[[双链]]` 指向的孤立页面，自动标 `status: retired` 退出默认检索（物理文件保留，`include_history: true` 随时可查）。
+### 6.2 C 档状态驱动软归档、可恢复与留史重压缩（不删物理原文件）
+1. **活跃事项永不硬退（`lifecycle.active_auto_retire: false`）**：`kind: active` 与 `task_state: ongoing` 进行中事项绝不因年龄或数量自动归档；A 档超出独立配额时仅做最新优先折叠并明示剩余条数与展开命令。
+2. **已完结流水软归档（可恢复、可检索）**：超过 `daily_archive_days`（默认 30 天）的 `working/daily/`、超过 `completed_task_archive_days`（默认 90 天）未召回的已完结 `working/tasks/`，以及超过 `wiki_orphan_archive_days`（默认 365 天）无入链无召回的孤立冷 `wiki/` 页，统一软标 `status: retired` 退出默认检索与 SQL 向量扫描集（物理文件保留，`include_history: true` 随时可查，并可通过 `zhi restore <id>` / `zhi_status(action="restore")` 一键恢复 `active`）。
+3. **演进替代淘汰**：新结论推翻旧结论时建立 `supersedes`，旧页标 `status: superseded`，立刻退出默认检索。
+4. **源头防碎片 + 留史重压缩**：主动摄入巩固优先 Update-in-Place；当 `profile/preferences.md` 超过 `preferences_warn_tokens`（默认 `800t`）或单篇 `wiki` 超过 `wiki_page_warn_tokens`（默认 `3500t`）/`≥ 5` 次追加更新时，`/zhi-review` 标红提示压缩；执行 `zhi compact` / `zhi_status(action="compact")` 时**强制先将压缩前全文快照写入不可变 `raw/`（`source_channel: compaction-archive`）并写入新文 `sources`**，确保零原文丢失。
 
 ### 6.3 零 GUI 发现与统一 4 Skill 交互入口
 - **自动知识驾驶舱（`wiki/_dashboard.md`）**：纯 Markdown 派生视图（Obsidian / 编辑器直接打开，顺 `[[双链]]` 跳转），一页聚合具体条目（非空洞数字）：待处理冲突、待沉淀会话具体预览、待晋升偏好候选、疑似重复页对、近期日常任务（供升格进 Wiki）、最近 7 天 Wiki 更新、高频核心资产、即将软退休冷页。
