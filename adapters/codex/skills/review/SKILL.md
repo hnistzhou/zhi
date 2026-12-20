@@ -1,32 +1,28 @@
 ---
 name: review
-description: Present substantive, decision-ready zhi review items first (pending sessions with key takeaways, conflicts, duplicates, recent tasks for wiki promotion) while staying strictly read-only, put a compact store status summary at the end, and wait for the user to decide.
+description: Present a crisp, one-screen read-only review of pending zhi items (1-line topic + core conclusion per item) with a compact status footer at the end, then wait for the user to decide.
 ---
 
 # Zhi Review (Codex)
 
 Unified read-first review and decision-gated maintenance workflow for `zhi`.
 
-## Phase 1: Read-Only Full Report (NEVER Mutate Yet)
+## Phase 1: Concise Read-Only Report (NEVER Mutate Yet)
 
 Unless the user explicitly requested a direct action in the same message (e.g., "直接沉淀", "暂停捕获", "恢复捕获") or this is an unattended scheduled run, **DO NOT run `consolidate_apply`, edit files, merge pages, or delete anything in Phase 1**.
 
 ### Data Collection (Read-Only)
-1. Call `zhi_status` with `action: "dashboard"`, `action: "status"`, and `action: "doctor"` (also `action: "audit"` only if the user asks about recent recalls).
-2. **Enrich non-zero items before replying so the user has enough information to decide**:
-   - **Pending `staging/inbox/*.jsonl`**: If the dashboard excerpt is too brief to judge the actual substance, read `~/.zhi/staging/inbox/<file>.jsonl` directly (read-only) and distill **2–4 concrete takeaways** plus a **recommended action** (e.g., digest into `working/tasks/` + `daily`, or if it summarizes an external article/PDF, also note whether `$zhi:ingest` into `wiki/` makes sense).
-   - **Human conflicts (`staging/conflicts/*`)**: Read both the original file and `.proposed.md` to summarize the concrete diff.
-   - **Duplicate wiki pairs (`cosine >= 0.88`)**: Compare both pages via `zhi_read` and summarize what overlaps vs differs.
-   - **Recent `working/tasks/*.md` (last 14 days)**: Show a **2–3 sentence substantive summary** of each task's conclusions (read via `zhi_read` if the dashboard excerpt isn't enough) and state whether it looks worth promoting into `wiki/`.
+1. Call `zhi_status` with `action: "dashboard"`, `action: "status"`, and `action: "doctor"` (call `action: "audit"` only if the user explicitly asks about recent recalls).
+2. Rely on the dashboard excerpts first; only inspect a `.jsonl` or conflict file when the dashboard excerpt is genuinely unclear.
 
-### Strict Output Layout (Review First, Status Last)
-1. **待你 Review 的具体内容（置顶，仅展开非零项）**：
-   - 只展开数量 > 0 的项（待沉淀会话、待晋升偏好候选、人工编辑冲突、疑似重复页对、近期可升格任务、即将软退休冷页），每项给出**足够拍板的实质内容摘要与建议处理方式**。
-   - 所有数量为 0 的巡检项**合并成 1 行收尾**（例如：`其余巡检项均为 0（人工冲突 0 · 重复页 0 · 偏好候选 0 · 待退休冷页 0）`），不要逐项占篇幅写“无”。
-2. **请选择下一步操作**：
-   - 仅基于当前实际存在的可执行项列出简明编号选项（例如：`1. 沉淀待处理会话到 working/profile`、`2. 将 <任务名> 升格进 wiki`、`3. 处理冲突/合并重复`、`4. 暂停/恢复自动捕获`、`5. 暂不处理`），**停下来等待用户决策**。
-3. **附：知识库状态（放最后，精简 2–3 行）**：
-   - 1–2 行汇总捕获状态（`active`/`paused`）、各层计数（`wiki` / `tasks` / `daily` / `profile` / `raw`）、索引规模与体检结果（全绿时只写 `doctor 7/7 OK`，有 warn/error 时才展开异常项）。
+### Strict Brevity & Layout (Target: ≤ 18 lines total, one glance)
+1. **待你 Review（置顶，仅展开非零项，每条严格 1–2 行）**：
+   - **待沉淀会话（N）**：每条严格用 **1 行**写清：`[来源/空间] 主题 — 1 句核心结论（≤50 字）→ 建议去向`（不要展开多条要点或长段复述）。
+   - **人工冲突 / 疑似重复 / 待晋升偏好 / 老化冷页**：仅当数量 > 0 时列出，每条严格 **1 行**（核心差异 + 建议选项）。
+   - **近期日常任务（可升格进 Wiki）**：每条严格 **1 行**：`标题（空间，日期）— 1 句核心结论（≤45 字）`。
+   - **所有 0 项合并为 1 行**：`其余均为 0（冲突 / 重复 / 偏好候选 / 待退休冷页）`。
+2. **请选择下一步**（3–5 个简短编号选项，不写长括号解释），**停下来等用户决策**。
+3. **库状态（放最底部，严格 1 行）**：`状态：捕获 active · 体检 7/7 OK · wiki X / tasks Y / daily Z / profile P / raw R`（仅当 `doctor` 有告警时另起 1 行说明异常）。
 
 ## Phase 2: Execute Only Approved Actions
 

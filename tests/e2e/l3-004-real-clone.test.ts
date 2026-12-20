@@ -391,9 +391,9 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
       "utf8",
     );
     expect(agyReview).toContain('action: "dashboard"');
-    expect(agyReview).toContain("Phase 1: Read-Only Full Report");
+    expect(agyReview).toContain("NEVER Mutate Yet");
     expect(codexReview).toContain('action: "dashboard"');
-    expect(codexReview).toContain("Phase 1: Read-Only Full Report");
+    expect(codexReview).toContain("NEVER Mutate Yet");
     expect(agyIngest).toContain('harness: "ingest"');
 
     const dshMod = await import(path.join(REPO_ROOT, "adapters/dsh/src/index.mjs"));
@@ -431,7 +431,7 @@ describe("L3-004 Automated E2E (Isolated Clone of ~/.zhi)", () => {
     const dshReviewBody = await dshProviders[0]!.get(dshReview);
     const dshIngestBody = await dshProviders[0]!.get(dshIngest);
     expect(dshReviewBody?.content).toContain('action: "dashboard"');
-    expect(dshReviewBody?.content).toContain("Phase 1: Read-Only Full Report");
+    expect(dshReviewBody?.content).toContain("NEVER Mutate Yet");
     expect(dshIngestBody?.content).toContain('harness: "ingest"');
 
     // Run real stdio MCP server against isolated clone to execute zhi_status(action="dashboard")

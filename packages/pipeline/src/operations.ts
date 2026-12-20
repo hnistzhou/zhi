@@ -2157,10 +2157,10 @@ export async function generateDashboard(
         turns: visible.length || parsed.hookEvents.length,
         date: dateStr,
         userPreview:
-          cleanUser.length > 160 ? `${cleanUser.slice(0, 160)}…` : cleanUser || "(empty)",
+          cleanUser.length > 100 ? `${cleanUser.slice(0, 100)}…` : cleanUser || "(empty)",
         assistantPreview:
-          cleanAssistant.length > 260
-            ? `${cleanAssistant.slice(0, 260)}…`
+          cleanAssistant.length > 180
+            ? `${cleanAssistant.slice(0, 180)}…`
             : cleanAssistant,
       });
     }
@@ -2200,7 +2200,7 @@ export async function generateDashboard(
           title,
           scope: doc.frontmatter.scope,
           updatedAt: doc.frontmatter.updated_at,
-          excerpt: bodyText.length > 220 ? `${bodyText.slice(0, 220)}…` : bodyText,
+          excerpt: bodyText.length > 140 ? `${bodyText.slice(0, 140)}…` : bodyText,
         });
       }
     } catch {
