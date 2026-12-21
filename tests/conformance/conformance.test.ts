@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ZhiStore } from "@zhi/core";
@@ -69,7 +69,9 @@ describe("Architecture Purity Gate (Constitution Rule 11)", () => {
       await readFile(path.join(REPO_ROOT, "adapters/antigravity/mcp_config.json"), "utf8"),
     );
     expect(agyManifest.name).toBe("zhi");
+    expect(agyHooks.zhi.SessionStart).toBeDefined();
     expect(agyHooks.zhi.PreInvocation).toBeDefined();
+    expect(agyHooks.zhi.Stop).toBeDefined();
     expect(agyMcp.mcpServers.zhi).toBeDefined();
 
     const codexManifest = JSON.parse(
@@ -181,15 +183,39 @@ describe("Cross-Harness Conformance (Antigravity + Codex + DeepSeek Harness)", (
     expect(dshContextText).toContain("Direct Prose");
     expect(dshContextText).toContain("Cache Strategy v2");
 
+    // Antigravity SessionStart -> strict protojson injectSteps format
     const agyStart = await runScript(
       path.join(REPO_ROOT, "adapters/antigravity/hooks/run-hook.sh"),
-      ["PreInvocation"],
-      { stdin: JSON.stringify({ cwd: REPO_ROOT }), env: { ZHI_HOME: home } },
+      ["SessionStart"],
+      {
+        stdin: JSON.stringify({ conversationId: "agy-1", workspacePaths: [REPO_ROOT] }),
+        env: { ZHI_HOME: home },
+      },
     );
     expect(agyStart.exitCode).toBe(0);
-    const agyContext = JSON.parse(agyStart.stdout).hookSpecificOutput.additionalContext;
+    const agyStartJson = JSON.parse(agyStart.stdout) as {
+      injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }>;
+    };
+    const agyContext = agyStartJson.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
     expect(agyContext).toContain("Direct Prose");
     expect(agyContext).toContain("Cache Strategy v2");
+
+    // Antigravity PreInvocation with invocationNum > 0 must debounce immediately to {}
+    const agyMidTurn = await runScript(
+      path.join(REPO_ROOT, "adapters/antigravity/hooks/run-hook.sh"),
+      ["PreInvocation"],
+      {
+        stdin: JSON.stringify({
+          conversationId: "agy-1",
+          cwd: REPO_ROOT,
+          invocationNum: 2,
+          lastUserInput: "Cache Strategy v2",
+        }),
+        env: { ZHI_HOME: home },
+      },
+    );
+    expect(agyMidTurn.exitCode).toBe(0);
+    expect(JSON.parse(agyMidTurn.stdout)).toEqual({});
 
     const codexStart = await runScript(
       path.join(REPO_ROOT, "adapters/codex/hooks/run-hook.sh"),
@@ -201,20 +227,55 @@ describe("Cross-Harness Conformance (Antigravity + Codex + DeepSeek Harness)", (
     expect(codexContext).toContain("Direct Prose");
     expect(codexContext).toContain("Cache Strategy v2");
 
-    // 4. Hook capture from Antigravity & Codex writes into shared staging/inbox/
+    // 4. Hook capture from Antigravity (real camelCase conversationId + lastUserInput + transcriptPath) & Codex
+    const agyTranscriptPath = path.join(home, "mock-agy-transcript.jsonl");
+    await writeFile(
+      agyTranscriptPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "USER_INPUT",
+          content: "<USER_REQUEST>\n帮我推进年度述职材料\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          thinking: "Internal private reasoning should never be captured.",
+          tool_calls: [{ name: "read_file" }],
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: "PLANNER_RESPONSE",
+          thinking: "Finalizing visible answer.",
+          content: "Captured final visible reply from Antigravity.",
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
     const agyStop = await runScript(
       path.join(REPO_ROOT, "adapters/antigravity/hooks/run-hook.sh"),
       ["Stop"],
       {
         stdin: JSON.stringify({
-          session_id: "agy-1",
+          conversationId: "agy-1",
           cwd: REPO_ROOT,
-          last_assistant_message: "Captured from Antigravity.",
+          lastUserInput: "帮我推进年度述职材料",
+          transcriptPath: agyTranscriptPath,
+          terminationReason: "NO_TOOL_CALL",
         }),
         env: { ZHI_HOME: home },
       },
     );
     expect(agyStop.exitCode).toBe(0);
+    expect(JSON.parse(agyStop.stdout)).toEqual({ decision: "allow" });
+
+    const agyInboxContent = (
+      await store.storage.read("staging/inbox/antigravity-agy-1.jsonl")
+    )?.content ?? "";
+    expect(agyInboxContent).toContain("帮我推进年度述职材料");
+    expect(agyInboxContent).toContain("Captured final visible reply from Antigravity.");
+    expect(agyInboxContent).not.toContain("Internal private reasoning");
 
     const codexPrompt = await runScript(
       path.join(REPO_ROOT, "adapters/codex/hooks/run-hook.sh"),

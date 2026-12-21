@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { open, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   type DocumentKind,
@@ -313,20 +315,126 @@ function parseArgs(argv: string[]): ParsedArgs {
   };
 }
 
+function stripAntigravityUserWrappers(raw: string): string {
+  const match = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(raw);
+  const inner = match?.[1] ?? raw;
+  return inner
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
+    .replace(/<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>/gi, "")
+    .replace(/<runtime_info>[\s\S]*?<\/runtime_info>/gi, "")
+    .trim();
+}
+
+/**
+ * Read the last completed user turn and final visible assistant response from an Antigravity
+ * transcript JSONL file (prefers sibling transcript_full.jsonl if present, reads only the tail
+ * 512 KB so hook execution stays under a few milliseconds even on multi-MB transcripts).
+ */
+async function readAntigravityTranscriptTurn(
+  transcriptPath: string,
+): Promise<{ userText?: string | undefined; assistantText?: string | undefined }> {
+  try {
+    const dir = path.dirname(transcriptPath);
+    const fullCandidate = path.join(dir, "transcript_full.jsonl");
+    const targetPath = existsSync(fullCandidate)
+      ? fullCandidate
+      : existsSync(transcriptPath)
+        ? transcriptPath
+        : null;
+    if (!targetPath) return {};
+
+    const info = await stat(targetPath);
+    if (info.size === 0) return {};
+
+    const maxBytes = 512 * 1024;
+    const offset = Math.max(0, info.size - maxBytes);
+    const readLen = info.size - offset;
+    const fh = await open(targetPath, "r");
+    let rawTail = "";
+    try {
+      const buf = Buffer.allocUnsafe(readLen);
+      const { bytesRead } = await fh.read(buf, 0, readLen, offset);
+      rawTail = buf.subarray(0, bytesRead).toString("utf8");
+    } finally {
+      await fh.close();
+    }
+
+    const lines = rawTail.split("\n");
+    if (offset > 0 && lines.length > 0) {
+      // Drop potentially truncated first partial line when reading from mid-file
+      lines.shift();
+    }
+
+    const parsed: Array<Record<string, unknown>> = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) continue;
+      try {
+        parsed.push(JSON.parse(trimmed) as Record<string, unknown>);
+      } catch {
+        // Ignore malformed/incomplete trailing line
+      }
+    }
+
+    // Find the last USER_INPUT step in the tail
+    let lastUserIdx = -1;
+    let userText: string | undefined;
+    for (let i = parsed.length - 1; i >= 0; i--) {
+      const entry = parsed[i]!;
+      const type = typeof entry.type === "string" ? entry.type.toUpperCase() : "";
+      if (type === "USER_INPUT" && typeof entry.content === "string" && entry.content.trim()) {
+        lastUserIdx = i;
+        userText = stripAntigravityUserWrappers(entry.content);
+        break;
+      }
+    }
+
+    // Find the last PLANNER_RESPONSE with non-empty visible `content` after that user turn
+    // (explicitly ignores `thinking` and intermediate tool-calling steps without `content`)
+    let assistantText: string | undefined;
+    const searchStart = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+    for (let i = parsed.length - 1; i >= searchStart; i--) {
+      const entry = parsed[i]!;
+      const type = typeof entry.type === "string" ? entry.type.toUpperCase() : "";
+      if (
+        type === "PLANNER_RESPONSE" &&
+        typeof entry.content === "string" &&
+        entry.content.trim()
+      ) {
+        assistantText = entry.content.trim();
+        break;
+      }
+    }
+
+    return { userText, assistantText };
+  } catch {
+    return {};
+  }
+}
+
+function resolveHookSessionId(payload: Record<string, unknown>): string {
+  return (
+    (typeof payload.conversationId === "string" && payload.conversationId) ||
+    (typeof payload.conversation_id === "string" && payload.conversation_id) ||
+    (typeof payload.session_id === "string" && payload.session_id) ||
+    (typeof payload.sessionId === "string" && payload.sessionId) ||
+    "default"
+  );
+}
+
 function extractHookText(payload: Record<string, unknown>): {
   text: string;
   role: "user" | "assistant" | "tool" | "system";
   toolName?: string | undefined;
   sessionId: string;
 } {
-  const sessionId =
-    (typeof payload.session_id === "string" && payload.session_id) ||
-    (typeof payload.sessionId === "string" && payload.sessionId) ||
-    (typeof payload.conversation_id === "string" && payload.conversation_id) ||
-    "default";
+  const sessionId = resolveHookSessionId(payload);
 
   if (typeof payload.prompt === "string" && payload.prompt.trim()) {
     return { text: payload.prompt, role: "user", sessionId };
+  }
+  if (typeof payload.lastUserInput === "string" && payload.lastUserInput.trim()) {
+    return { text: stripAntigravityUserWrappers(payload.lastUserInput), role: "user", sessionId };
   }
   if (typeof payload.last_assistant_message === "string" && payload.last_assistant_message.trim()) {
     return { text: payload.last_assistant_message, role: "assistant", sessionId };
@@ -1299,17 +1407,28 @@ export async function runCli(
             }
           }
 
+          const firstWorkspacePath =
+            Array.isArray(payload.workspacePaths) &&
+            typeof payload.workspacePaths[0] === "string"
+              ? payload.workspacePaths[0]
+              : undefined;
           const effectiveCwd =
             args.cwd ??
             (typeof payload.cwd === "string" ? payload.cwd : undefined) ??
+            firstWorkspacePath ??
             process.cwd();
           const scope = resolveSpaceFromCwd(effectiveCwd);
 
           const lower = eventName.toLowerCase();
-          const claimFirstTurnPreRecall = async (sessionKey: string): Promise<boolean> => {
-            const markerPath = "staging/prerecall-sessions.json";
+          const isAntigravity = harness.trim().toLowerCase() === "antigravity";
+
+          const claimSessionMarker = async (
+            markerPath: string,
+            sessionKey: string,
+            ttlMs: number = 24 * 60 * 60 * 1000,
+          ): Promise<boolean> => {
             const nowMs = Date.now();
-            const cutoffMs = nowMs - 24 * 60 * 60 * 1000;
+            const cutoffMs = nowMs - ttlMs;
             let records: Record<string, number> = {};
             try {
               const snap = await store.storage.read(markerPath);
@@ -1344,7 +1463,10 @@ export async function runCli(
             }
             const cfg = await store.getConfig();
             if (!cfg.loop.first_turn_prerecall) return "";
-            const claimed = await claimFirstTurnPreRecall(`${harness}:${sessionId}`);
+            const claimed = await claimSessionMarker(
+              "staging/prerecall-sessions.json",
+              `${harness}:${sessionId}`,
+            );
             if (!claimed) return "";
             const embedder = cfg.models.embed
               ? createEmbeddingProvider(cfg.models.embed)
@@ -1367,47 +1489,150 @@ export async function runCli(
             }
           };
 
+          const emitInjectedContext = (combined: string) => {
+            if (!combined) {
+              if (args.json && isAntigravity) io.stdout("{}");
+              return;
+            }
+            if (!args.json) {
+              io.stdout(combined);
+              return;
+            }
+            if (isAntigravity) {
+              // Antigravity strict protojson schema: SessionStart / PreInvocation require injectSteps
+              io.stdout(
+                JSON.stringify({
+                  injectSteps: [
+                    {
+                      systemMessage: {
+                        systemMessage: combined,
+                      },
+                    },
+                  ],
+                }),
+              );
+            } else {
+              io.stdout(
+                JSON.stringify({
+                  hookSpecificOutput: {
+                    hookEventName: eventName,
+                    additionalContext: combined,
+                  },
+                }),
+              );
+            }
+          };
+
           if (lower === "session-start" || lower === "preinvocation" || lower === "sessionstart") {
+            // Antigravity PreInvocation fires before EVERY model call in a tool-use loop;
+            // gate strictly on invocationNum === 0 (or omitted) to avoid repeated injection/latency.
+            if (
+              isAntigravity &&
+              lower === "preinvocation" &&
+              typeof payload.invocationNum === "number" &&
+              payload.invocationNum > 0
+            ) {
+              if (args.json) io.stdout("{}");
+              return 0;
+            }
+
             if (await store.isInitialized()) {
               const state = await store.getState();
               if (!state.paused) {
-                const ctx = await assembleStartupContext(store, {
-                  currentSpace: scope,
-                  harness,
-                  maxTokens: args.maxTokens,
-                });
+                const sid = resolveHookSessionId(payload);
                 const chunks: string[] = [];
-                if (ctx.text) chunks.push(ctx.text);
 
-                // If host provides the opening prompt on PreInvocation, attach B-tier pre-recall once
-                const openingPrompt =
-                  typeof payload.prompt === "string"
-                    ? payload.prompt
-                    : typeof payload.userPrompt === "string"
-                      ? payload.userPrompt
-                      : "";
-                if (openingPrompt.trim()) {
-                  const sid = extractHookText(payload).sessionId;
-                  const preText = await runOptionalPreRecall(openingPrompt, sid).catch(() => "");
+                // Avoid injecting A-tier startup context twice when both SessionStart and PreInvocation(0) run
+                const shouldInjectStartup =
+                  !isAntigravity ||
+                  sid === "default" ||
+                  (await claimSessionMarker(
+                    "staging/startup-sessions.json",
+                    `${harness}:${sid}`,
+                    12 * 60 * 60 * 1000,
+                  ));
+
+                if (shouldInjectStartup) {
+                  const ctx = await assembleStartupContext(store, {
+                    currentSpace: scope,
+                    harness,
+                    maxTokens: args.maxTokens,
+                  });
+                  if (ctx.text) chunks.push(ctx.text);
+                }
+
+                // If host provides the opening prompt (Antigravity lastUserInput / prompt), attach B-tier pre-recall once
+                const rawOpeningPrompt =
+                  typeof payload.lastUserInput === "string"
+                    ? stripAntigravityUserWrappers(payload.lastUserInput)
+                    : typeof payload.prompt === "string"
+                      ? payload.prompt
+                      : typeof payload.userPrompt === "string"
+                        ? payload.userPrompt
+                        : "";
+                if (rawOpeningPrompt.trim()) {
+                  const preText = await runOptionalPreRecall(rawOpeningPrompt, sid).catch(() => "");
                   if (preText) chunks.push(preText);
                 }
 
-                const combined = chunks.join("\n\n").trim();
-                if (combined) {
-                  if (args.json) {
-                    io.stdout(
-                      JSON.stringify({
-                        hookSpecificOutput: {
-                          hookEventName: eventName,
-                          additionalContext: combined,
-                        },
-                      }),
-                    );
-                  } else {
-                    io.stdout(combined);
-                  }
-                }
+                emitInjectedContext(chunks.join("\n\n").trim());
+                return 0;
               }
+            }
+            if (args.json && isAntigravity) io.stdout("{}");
+            return 0;
+          }
+
+          if (isAntigravity && lower === "stop") {
+            const sessionId = resolveHookSessionId(payload);
+            const transcriptPath =
+              typeof payload.transcriptPath === "string" ? payload.transcriptPath : "";
+            const transcriptTurn = transcriptPath
+              ? await readAntigravityTranscriptTurn(transcriptPath)
+              : {};
+
+            const userText =
+              (typeof payload.lastUserInput === "string" && payload.lastUserInput.trim()
+                ? stripAntigravityUserWrappers(payload.lastUserInput)
+                : undefined) ??
+              (typeof payload.prompt === "string" && payload.prompt.trim()
+                ? payload.prompt.trim()
+                : undefined) ??
+              transcriptTurn.userText;
+
+            const assistantText =
+              (typeof payload.last_assistant_message === "string" &&
+              payload.last_assistant_message.trim()
+                ? payload.last_assistant_message.trim()
+                : undefined) ??
+              (typeof payload.response === "string" && payload.response.trim()
+                ? payload.response.trim()
+                : undefined) ??
+              transcriptTurn.assistantText;
+
+            if (userText) {
+              await captureHookEvent(store, {
+                harness,
+                event: eventName,
+                sessionId,
+                scope,
+                role: "user",
+                text: userText,
+              });
+            }
+            if (assistantText) {
+              await captureHookEvent(store, {
+                harness,
+                event: eventName,
+                sessionId,
+                scope,
+                role: "assistant",
+                text: assistantText,
+              });
+            }
+            // Antigravity Stop strict protojson schema requires `decision` (anything other than "continue" allows stop)
+            if (args.json) {
+              io.stdout(JSON.stringify({ decision: "allow" }));
             }
             return 0;
           }
@@ -1438,18 +1663,7 @@ export async function runCli(
                 extracted.sessionId,
               ).catch(() => "");
               if (preText) {
-                if (args.json) {
-                  io.stdout(
-                    JSON.stringify({
-                      hookSpecificOutput: {
-                        hookEventName: eventName,
-                        additionalContext: preText,
-                      },
-                    }),
-                  );
-                } else {
-                  io.stdout(preText);
-                }
+                emitInjectedContext(preText);
               }
             }
           }

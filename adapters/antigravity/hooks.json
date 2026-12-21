@@ -1,17 +1,24 @@
 {
   "zhi": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bash ./hooks/run-hook.sh SessionStart",
+        "timeout": 5
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",
         "command": "bash ./hooks/run-hook.sh PreInvocation",
-        "timeout": 3
+        "timeout": 5
       }
     ],
     "Stop": [
       {
         "type": "command",
         "command": "bash ./hooks/run-hook.sh Stop",
-        "timeout": 3
+        "timeout": 5
       }
     ]
   }
