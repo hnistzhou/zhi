@@ -224,4 +224,54 @@ describe("Open-ended universal profile & preferences", () => {
     expect(candCode).toBe(0);
     expect(out.join("\n")).toContain("No pending profile/preference candidates.");
   });
+
+  test("updates matching bold fields in-place across sections without duplicating or leaking on-demand fields", async () => {
+    const { store, index } = await makeFixture();
+    try {
+      // Seed personal background under （on-demand）
+      await rememberItem(store, index, {
+        title: "出生年份",
+        content: "约 1987（待确认）",
+        kind: "profile",
+        scope: "personal",
+        section: "个人背景",
+        onDemand: true,
+      });
+      await rememberItem(store, index, {
+        title: "家庭",
+        content: "一家四口，有一对双胞胎女儿",
+        kind: "profile",
+        scope: "personal",
+        section: "个人背景",
+        onDemand: true,
+      });
+
+      // Simulate an agent confirming personal background WITHOUT passing `section`
+      await rememberItem(store, index, {
+        title: "用户个人背景",
+        content: "- **出生年份**：1987\n- **性别**：男\n- **家庭**：一家四口，有一对双胞胎女儿",
+        kind: "profile",
+        scope: "personal",
+      });
+
+      const body = parseMarkdownDocument(
+        (await store.storage.read("profile/profile.md"))!.content,
+      ).body;
+
+      // Exact single occurrence of each field — zero duplicates!
+      expect(body.match(/\*\*出生年份\*\*/g)?.length).toBe(1);
+      expect(body.match(/\*\*性别\*\*/g)?.length).toBe(1);
+      expect(body.match(/\*\*家庭\*\*/g)?.length).toBe(1);
+      expect(body).toContain("- **出生年份**：1987");
+      expect(body).not.toContain("待确认");
+
+      // None of them leaked into A-tier startup context!
+      const startup = await assembleStartupContext(store);
+      expect(startup.text).not.toContain("1987");
+      expect(startup.text).not.toContain("双胞胎");
+      expect(startup.text).not.toContain("性别");
+    } finally {
+      index.close();
+    }
+  });
 });

@@ -1334,7 +1334,7 @@ Rules:
 4. For "profile" / "preference" items (open-ended H2 sections — reuse existing sections or create a natural custom H2 heading when none fit; append "（on-demand）" for sensitive/low-frequency personal background):
    - Always check the provided existing profile/preferences summary first.
    - Set "profile_op": "reinforce" if it confirms an already-active entry (never duplicate it), "add" for a new fact/rule, "update" if it proposes changing an existing confirmed value, or "conflict" if it contradicts an existing rule.
-   - Prefer crisp single-line rules ("触发条件 → 执行规则") without duplicating the title as an H1 heading inside "content".
+   - Prefer crisp single-line final values/rules ("触发条件 → 执行规则") without duplicating the title as an H1 heading inside "content". Never write derivation prose, inference steps, or confirmation quotes in parentheses (e.g. write "1987", NOT "约 1987（由…推算；用户确认是对的）"); provenance belongs solely in metadata comments/sources. Only append brief "（待确认）" while unconfirmed, and remove it once confirmed.
 5. Prefer updating an existing active wiki page instead of creating duplicate fragments: if an item expands an existing page listed in the active wiki catalog, set "update_target_id" to that page's ID; otherwise set "update_target_id": null.
 6. If a new decision or fact contradicts an existing active item ID provided in context, put the old ID in "supersedes" (and set "update_target_id": null).
 
@@ -1355,7 +1355,7 @@ Rules:
 5. For "profile" / "preference" items (open-ended H2 sections — reuse existing sections or create a natural custom H2 heading when none fit; append "（on-demand）" for sensitive/low-frequency personal background):
    - Always check the provided existing profile/preferences summary first.
    - Set "profile_op": "reinforce" if it confirms an already-active entry (never duplicate it), "add" for a new fact/rule, "update" if it proposes changing an existing confirmed value, or "conflict" if it contradicts an existing rule.
-   - Prefer crisp single-line rules ("触发条件 → 执行规则") without duplicating the title as an H1 heading inside "content".
+   - Prefer crisp single-line final values/rules ("触发条件 → 执行规则") without duplicating the title as an H1 heading inside "content". Never write derivation prose, inference steps, or confirmation quotes in parentheses (e.g. write "1987", NOT "约 1987（由…推算；用户确认是对的）"); provenance belongs solely in metadata comments/sources. Only append brief "（待确认）" while unconfirmed, and remove it once confirmed.
 
 Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days", "update_target_id", "section", "profile_op" }]}.`;
 

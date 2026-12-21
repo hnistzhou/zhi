@@ -354,71 +354,252 @@ export interface UpsertProfileEntryOptions {
   onDemand?: boolean | undefined;
 }
 
+function extractRawSourcesFromText(text: string): string[] {
+  const found: string[] = [];
+  const commentRe = /<!--\s*([^>]*?)\s*-->/g;
+  let m: RegExpExecArray | null;
+  while ((m = commentRe.exec(text)) !== null) {
+    const rawIds = m[1]!.match(/raw:[0-9A-Z]{26}/g);
+    if (rawIds) found.push(...rawIds);
+  }
+  return found;
+}
+
+function buildMetaComment(
+  dateStr: string,
+  sources: string[],
+  autoPromoted?: boolean,
+): string {
+  const metaParts: string[] = [];
+  if (autoPromoted) metaParts.push("auto-promoted");
+  metaParts.push(`verified: ${dateStr}`);
+  const merged = Array.from(new Set(sources)).slice(-8);
+  if (merged.length > 0) {
+    metaParts.push(`sources: ${merged.join(", ")}`);
+  }
+  return `<!-- ${metaParts.join(", ")} -->`;
+}
+
+function extractBoldFieldKey(line: string): string | null {
+  const clean = stripHtmlComments(line).trim();
+  const m = /^[-*]\s+\*\*(.+?)\*\*\s*[:：]/.exec(clean);
+  if (!m?.[1]) return null;
+  const norm = normalizeTitleForCompare(m[1]);
+  return norm.length >= 2 ? norm : null;
+}
+
 /**
- * Insert a clean, compact entry into an existing H2 section (or create a new custom H2 section).
- * Open-ended: never restricts section names to a fixed enum.
+ * Split multi-bullet content (e.g. "- **出生年份**：1987\n- **性别**：男") into individual bullet entries.
+ * Returns null if content is not a pure list of top-level bullets.
+ */
+function splitPureBulletList(content: string): string[] | null {
+  const rawLines = content.split("\n").map((l) => l.trimEnd());
+  const nonEmpty = rawLines.filter((l) => l.trim() !== "");
+  if (nonEmpty.length === 0) return null;
+  if (!nonEmpty.every((l) => /^[-*]\s+/.test(l.trim()))) return null;
+  return nonEmpty.map((l) => l.trim().replace(/\s*<!--[\s\S]*?-->\s*$/, "").trimEnd());
+}
+
+/**
+ * Insert or update entries in an existing H2 section (or create a new custom H2 section).
+ * - Open-ended: never restricts section names to a fixed enum.
+ * - Cross-section field dedup: when an incoming `- **Field**：...` matches an existing bullet key
+ *   anywhere in the file, updates it in-place (keeping its existing section if caller omitted `section`,
+ *   preventing accidental duplicates or `(on-demand)` privacy leaks).
+ * - Smart section inference: when caller omits `section`, matches existing sections by `title`
+ *   (e.g. "用户个人背景" -> "个人背景（on-demand）") or sibling matched fields before falling back.
  */
 export function upsertEntryIntoProfileSection(
   body: string,
   options: UpsertProfileEntryOptions,
 ): { body: string; sectionHeading: string } {
   const cleanContent = stripDuplicateLeadingHeading(options.title, options.content);
-  const metaParts: string[] = [];
-  if (options.autoPromoted) metaParts.push("auto-promoted");
-  metaParts.push(`verified: ${options.dateStr}`);
-  if (options.sources && options.sources.length > 0) {
-    metaParts.push(`sources: ${options.sources.join(", ")}`);
-  }
-  const metaComment = `<!-- ${metaParts.join(", ")} -->`;
-
-  const isSingleLine = !cleanContent.includes("\n");
-  const startsWithBullet = /^[-*]\s+/.test(cleanContent);
-  const titleAlreadyStarts =
-    !isSingleLine ||
-    normalizeTitleForCompare(cleanContent).startsWith(normalizeTitleForCompare(options.title));
-
-  let formattedEntry: string;
-  if (isSingleLine && !startsWithBullet) {
-    formattedEntry = titleAlreadyStarts
-      ? `- ${cleanContent} ${metaComment}`
-      : `- **${options.title}**：${cleanContent} ${metaComment}`;
-  } else if (startsWithBullet) {
-    formattedEntry = `${cleanContent}\n${metaComment}`;
-  } else {
-    formattedEntry = `- **${options.title}**\n${cleanContent
-      .split("\n")
-      .map((l) => (l.trim() ? `  ${l}` : ""))
-      .join("\n")}\n  ${metaComment}`;
-  }
-
-  let requestedHeading = (options.section?.trim() || options.defaultSection).replace(/^#+\s*/, "");
-  if (options.onDemand && !isOnDemandSectionHeading(requestedHeading)) {
-    requestedHeading = `${requestedHeading}（on-demand）`;
-  }
-  const targetKey = normalizeSectionKey(requestedHeading);
-
-  const parsed = parseProfileSections(body);
-  const existingIdx = parsed.sections.findIndex(
-    (s) => normalizeSectionKey(s.heading) === targetKey,
+  const incomingSources = options.sources ?? [];
+  const metaComment = buildMetaComment(
+    options.dateStr,
+    incomingSources,
+    options.autoPromoted,
   );
 
-  let chosenHeading: string;
-  if (existingIdx >= 0) {
-    const sec = parsed.sections[existingIdx]!;
-    chosenHeading = sec.heading;
+  const parsed = parseProfileSections(body);
+  const explicitSectionRaw = options.section?.trim().replace(/^#+\s*/, "") || null;
+  const explicitHeading = explicitSectionRaw
+    ? options.onDemand && !isOnDemandSectionHeading(explicitSectionRaw)
+      ? `${explicitSectionRaw}（on-demand）`
+      : explicitSectionRaw
+    : null;
+  const explicitKey = explicitHeading ? normalizeSectionKey(explicitHeading) : null;
+
+  // Locate existing bullet by normalized bold key across all sections
+  const findExistingBulletByKey = (
+    fieldKey: string,
+  ): { secIdx: number; lineIdx: number; existingLine: string } | null => {
+    for (let si = 0; si < parsed.sections.length; si++) {
+      const sec = parsed.sections[si]!;
+      for (let li = 0; li < sec.lines.length; li++) {
+        const key = extractBoldFieldKey(sec.lines[li]!);
+        if (key && key === fieldKey) {
+          return { secIdx: si, lineIdx: li, existingLine: sec.lines[li]! };
+        }
+      }
+    }
+    return null;
+  };
+
+  // Infer an existing section from `title` when caller omitted `section`
+  const inferSectionIdxFromTitle = (): number => {
+    const titleKey = normalizeSectionKey(options.title);
+    if (titleKey.length < 2) return -1;
+    let bestIdx = -1;
+    let bestLen = 0;
+    for (let si = 0; si < parsed.sections.length; si++) {
+      const secKey = normalizeSectionKey(parsed.sections[si]!.heading);
+      if (
+        secKey.length >= 2 &&
+        (secKey === titleKey || titleKey.includes(secKey) || secKey.includes(titleKey))
+      ) {
+        if (secKey.length > bestLen) {
+          bestIdx = si;
+          bestLen = secKey.length;
+        }
+      }
+    }
+    return bestIdx;
+  };
+
+  const ensureSection = (heading: string): number => {
+    const key = normalizeSectionKey(heading);
+    const idx = parsed.sections.findIndex(
+      (s) => normalizeSectionKey(s.heading) === key,
+    );
+    if (idx >= 0) return idx;
+    parsed.sections.push({
+      heading,
+      onDemand: isOnDemandSectionHeading(heading),
+      lines: [],
+      substantiveText: "",
+      isEmpty: true,
+    });
+    return parsed.sections.length - 1;
+  };
+
+  const appendLineToSection = (secIdx: number, line: string) => {
+    const sec = parsed.sections[secIdx]!;
     while (sec.lines.length > 0 && sec.lines[sec.lines.length - 1]!.trim() === "") {
       sec.lines.pop();
     }
-    sec.lines.push(formattedEntry);
+    sec.lines.push(line);
+    sec.substantiveText = stripHtmlComments(sec.lines.join("\n"));
+    sec.isEmpty = sec.substantiveText.length === 0;
+  };
+
+  const bulletList = splitPureBulletList(cleanContent);
+  const isSingleLine = !cleanContent.includes("\n");
+  const startsWithBullet = /^[-*]\s+/.test(cleanContent);
+
+  // Build normalized individual items when content is a pure bullet list or single line
+  let itemLines: string[] | null = null;
+  if (bulletList) {
+    itemLines = bulletList;
+  } else if (isSingleLine && !startsWithBullet) {
+    const titleAlreadyStarts = normalizeTitleForCompare(cleanContent).startsWith(
+      normalizeTitleForCompare(options.title),
+    );
+    itemLines = [
+      titleAlreadyStarts
+        ? `- ${cleanContent}`
+        : `- **${options.title}**：${cleanContent}`,
+    ];
+  }
+
+  let chosenHeading = explicitHeading ?? options.defaultSection;
+
+  if (itemLines) {
+    // First pass: check which existing section(s) any incoming fields already belong to
+    const inferredFromTitleIdx = explicitHeading ? -1 : inferSectionIdxFromTitle();
+    let inferredFromSiblingIdx = -1;
+    if (!explicitHeading) {
+      for (const rawBullet of itemLines) {
+        const fk = extractBoldFieldKey(rawBullet);
+        if (!fk) continue;
+        const found = findExistingBulletByKey(fk);
+        if (found) {
+          inferredFromSiblingIdx = found.secIdx;
+          break;
+        }
+      }
+    }
+
+    const fallbackHeading = explicitHeading
+      ? explicitHeading
+      : options.onDemand && !isOnDemandSectionHeading(options.defaultSection)
+        ? `${options.defaultSection}（on-demand）`
+        : options.defaultSection;
+
+    const resolveFallbackSecIdx = (): number => {
+      if (explicitHeading) return ensureSection(explicitHeading);
+      if (inferredFromTitleIdx >= 0) return inferredFromTitleIdx;
+      if (inferredFromSiblingIdx >= 0) return inferredFromSiblingIdx;
+      return ensureSection(fallbackHeading);
+    };
+
+    for (const rawBullet of itemLines) {
+      const fk = extractBoldFieldKey(rawBullet);
+      const existing = fk ? findExistingBulletByKey(fk) : null;
+
+      if (existing) {
+        const mergedSources = [
+          ...extractRawSourcesFromText(existing.existingLine),
+          ...incomingSources,
+        ];
+        const mergedMeta = buildMetaComment(
+          options.dateStr,
+          mergedSources,
+          options.autoPromoted,
+        );
+        const updatedLine = `${rawBullet} ${mergedMeta}`;
+
+        const existingSec = parsed.sections[existing.secIdx]!;
+        const sameSection =
+          !explicitKey || normalizeSectionKey(existingSec.heading) === explicitKey;
+
+        if (sameSection) {
+          existingSec.lines[existing.lineIdx] = updatedLine;
+          existingSec.substantiveText = stripHtmlComments(existingSec.lines.join("\n"));
+          existingSec.isEmpty = existingSec.substantiveText.length === 0;
+          chosenHeading = existingSec.heading;
+        } else {
+          // Caller explicitly requested a different section -> move without leaving a duplicate
+          existingSec.lines.splice(existing.lineIdx, 1);
+          existingSec.substantiveText = stripHtmlComments(existingSec.lines.join("\n"));
+          existingSec.isEmpty = existingSec.substantiveText.length === 0;
+          const destIdx = ensureSection(explicitHeading!);
+          appendLineToSection(destIdx, updatedLine);
+          chosenHeading = parsed.sections[destIdx]!.heading;
+        }
+      } else {
+        const destIdx = resolveFallbackSecIdx();
+        appendLineToSection(destIdx, `${rawBullet} ${metaComment}`);
+        chosenHeading = parsed.sections[destIdx]!.heading;
+      }
+    }
   } else {
-    chosenHeading = requestedHeading;
-    parsed.sections.push({
-      heading: chosenHeading,
-      onDemand: isOnDemandSectionHeading(chosenHeading),
-      lines: [formattedEntry],
-      substantiveText: stripHtmlComments(formattedEntry),
-      isEmpty: false,
-    });
+    const formattedEntry = startsWithBullet
+      ? `${cleanContent}\n${metaComment}`
+      : `- **${options.title}**\n${cleanContent
+          .split("\n")
+          .map((l) => (l.trim() ? `  ${l}` : ""))
+          .join("\n")}\n  ${metaComment}`;
+
+    const inferredIdx = explicitHeading ? -1 : inferSectionIdxFromTitle();
+    const fallbackHeading = explicitHeading
+      ? explicitHeading
+      : options.onDemand && !isOnDemandSectionHeading(options.defaultSection)
+        ? `${options.defaultSection}（on-demand）`
+        : options.defaultSection;
+    const destIdx = inferredIdx >= 0 ? inferredIdx : ensureSection(fallbackHeading);
+    appendLineToSection(destIdx, formattedEntry);
+    chosenHeading = parsed.sections[destIdx]!.heading;
   }
 
   const out: string[] = [];
