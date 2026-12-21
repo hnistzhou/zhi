@@ -118,7 +118,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "zhi_remember",
     description:
-      "Explicitly persist a confirmed preference, decision, playbook, or deep-dialogue insight into zhi. ONLY call when the user asks to remember/save something or finalizes a major decision; routine capture runs automatically in the background.",
+      "Explicitly persist a confirmed profile detail, preference, decision, playbook, or deep-dialogue insight into zhi. For profile/preference, sections are open-ended H2 headings (reuse existing or create custom freely; append （on-demand） for low-frequency/sensitive background omitted from A-tier startup context). ONLY call when the user asks to remember/save something or finalizes a major decision; routine capture runs automatically in the background.",
     inputSchema: {
       type: "object",
       properties: {
@@ -128,6 +128,16 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         scope: {
           type: "string",
           description: "Defaults to current workspace space or personal",
+        },
+        section: {
+          type: "string",
+          description:
+            "Optional H2 section heading for profile/preference (open-ended: reuse existing or create any custom heading; append （on-demand） to omit from A-tier startup context).",
+        },
+        on_demand: {
+          type: "boolean",
+          description:
+            "When true for profile/preference, places the entry into an （on-demand） section excluded from A-tier startup context.",
         },
         entities: { type: "array", items: { type: "string" } },
         supersedes: {
@@ -407,6 +417,12 @@ export async function callMcpTool(
             content,
             kind: kindRaw,
             scope,
+            section:
+              typeof args.section === "string" && args.section.trim()
+                ? args.section.trim()
+                : undefined,
+            onDemand:
+              typeof args.on_demand === "boolean" ? args.on_demand : undefined,
             entities: Array.isArray(args.entities)
               ? args.entities.filter((v): v is string => typeof v === "string")
               : undefined,

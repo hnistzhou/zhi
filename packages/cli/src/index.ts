@@ -3,8 +3,10 @@ import {
   type DocumentKind,
   type ScopeRef,
   ZhiStore,
+  countTokens,
   isDocumentKind,
   isValidScope,
+  parseMarkdownDocument,
   resolveSpaceFromCwd,
 } from "@zhi/core";
 import { ZhiIndex } from "@zhi/index-sqlite";
@@ -19,18 +21,21 @@ import {
   consolidate,
   createEmbeddingProvider,
   createHarnessLlmResolver,
+  filterProfileSectionsForStartup,
   forgetItem,
   generateDashboard,
   getScheduleStatus,
   ingestSource,
   installSchedule,
   lintStore,
+  loadProfileCandidates,
   prepareConsolidation,
   readAudit,
   recordAudit,
   rememberItem,
   restoreItem,
   setupStore,
+  summarizeProfileDocument,
   uninstallSchedule,
 } from "@zhi/pipeline";
 
@@ -73,7 +78,8 @@ Commands:
   reindex                   Rebuild derived SQLite index (BM25 + vectors + graph)
   search <query>            Hybrid search across memories and wiki
   read <id|uri|path>        Read full document details and graph links
-  remember <content>        Persist an explicit memory/insight (--title, --kind, --scope)
+  remember <content>        Persist an explicit memory/insight (--title, --kind, --scope, --section)
+  profile [show|add|candidates] Inspect or update open-ended profile/preferences sections (--section, --on-demand)
   ingest <path|url>         Ingest raw text (--text), file, or URL into raw/
   forget <id|uri|path>      Retire (or --hard delete) a memory/wiki document
   consolidate               Process inbox by source harness (--daily|--weekly|--harness|--prepare|--apply)
@@ -124,6 +130,7 @@ interface ParsedArgs {
   includeRaw: boolean;
   hard: boolean;
   pinned: boolean;
+  onDemand: boolean;
   help: boolean;
 }
 
@@ -161,6 +168,7 @@ function parseArgs(argv: string[]): ParsedArgs {
   let includeRaw = false;
   let hard = false;
   let pinned = false;
+  let onDemand = false;
   let help = false;
 
   const takeValue = (arg: string, flag: string, i: number): [string | undefined, number] => {
@@ -183,6 +191,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       hard = true;
     } else if (arg === "--pinned") {
       pinned = true;
+    } else if (arg === "--on-demand") {
+      onDemand = true;
     } else if (arg === "--skip-reindex") {
       skipReindex = true;
     } else if (arg === "--daily") {
@@ -298,6 +308,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     includeRaw,
     hard,
     pinned,
+    onDemand,
     help,
   };
 }
@@ -767,6 +778,8 @@ export async function runCli(
               content,
               kind: kindRaw,
               scope,
+              section: args.section,
+              onDemand: args.onDemand,
               entities: args.entities,
               supersedes: args.supersedes,
               pinned: args.pinned,
@@ -783,6 +796,155 @@ export async function runCli(
         } finally {
           idx.close();
         }
+      }
+
+      case "profile": {
+        if (!(await store.isInitialized())) await store.init();
+        const sub = args.positionals[0] ?? "show";
+        const cfg = await store.getConfig();
+        const encoding = cfg.budgets.token_encoding ?? "o200k_base";
+
+        if (sub === "add") {
+          const content = (args.text ?? args.positionals.slice(1).join(" ")).trim();
+          if (!content) {
+            io.stderr(
+              "Usage: zhi profile add [--kind profile|preference] [--section <H2>] [--on-demand] [--title <t>] <content>",
+            );
+            return 1;
+          }
+          const kindRaw = args.kind ?? "preference";
+          if (
+            kindRaw !== "profile" &&
+            kindRaw !== "preference" &&
+            kindRaw !== "interest" &&
+            kindRaw !== "principle"
+          ) {
+            io.stderr(`Invalid profile kind: ${kindRaw} (use profile or preference)`);
+            return 1;
+          }
+          const title = args.title?.trim() || content.slice(0, 60);
+          const embedder = cfg.models.embed
+            ? createEmbeddingProvider(cfg.models.embed)
+            : undefined;
+          const idx = ZhiIndex.openForStore(store);
+          try {
+            const res = await rememberItem(
+              store,
+              idx,
+              {
+                title,
+                content,
+                kind: kindRaw,
+                scope: "personal",
+                section: args.section,
+                onDemand: args.onDemand,
+                entities: args.entities,
+                author: "human",
+              },
+              { embedder },
+            );
+            if (args.json) {
+              io.stdout(JSON.stringify(res, null, 2));
+            } else {
+              io.stdout(
+                `Updated ${res.path}${args.section ? ` [## ${args.section}${args.onDemand ? "（on-demand）" : ""}]` : ""} (raw:${res.rawId})`,
+              );
+            }
+            return 0;
+          } finally {
+            idx.close();
+          }
+        }
+
+        if (sub === "candidates") {
+          const candidates = await loadProfileCandidates(store);
+          if (args.json) {
+            io.stdout(JSON.stringify({ candidates }, null, 2));
+          } else if (candidates.length === 0) {
+            io.stdout("No pending profile/preference candidates.");
+          } else {
+            io.stdout(`Pending profile/preference candidates (${candidates.length}):`);
+            for (const c of candidates) {
+              io.stdout(
+                `  - [${c.kind}] ${c.title} (count=${c.evidence_count}): ${c.statement}`,
+              );
+            }
+          }
+          return 0;
+        }
+
+        const [profileSnap, prefSnap, candidates] = await Promise.all([
+          store.storage.read("profile/profile.md"),
+          store.storage.read("profile/preferences.md"),
+          loadProfileCandidates(store),
+        ]);
+
+        const describe = (logicalPath: string, content: string | undefined) => {
+          if (!content) {
+            return {
+              path: logicalPath,
+              totalTokens: 0,
+              startupTokens: 0,
+              sections: [] as ReturnType<typeof summarizeProfileDocument>,
+            };
+          }
+          const body = parseMarkdownDocument(content).body;
+          const startupBody = filterProfileSectionsForStartup(body);
+          return {
+            path: logicalPath,
+            totalTokens: countTokens(body, encoding),
+            startupTokens: countTokens(startupBody, encoding),
+            sections: summarizeProfileDocument(body),
+          };
+        };
+
+        const profileInfo = describe("profile/profile.md", profileSnap?.content);
+        const prefInfo = describe("profile/preferences.md", prefSnap?.content);
+
+        if (args.json) {
+          io.stdout(
+            JSON.stringify(
+              {
+                encoding,
+                startupBudgetTokens: cfg.budgets.startup_sections.profile_tokens,
+                files: [profileInfo, prefInfo],
+                pendingCandidates: candidates.length,
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          io.stdout(
+            `Profile & Preferences (open-ended H2 sections; budget=${cfg.budgets.startup_sections.profile_tokens} ${encoding} tokens)`,
+          );
+          for (const info of [profileInfo, prefInfo]) {
+            io.stdout(
+              `\n${info.path} (startup=${info.startupTokens}t / total=${info.totalTokens}t):`,
+            );
+            if (info.sections.length === 0) {
+              io.stdout("  (no H2 sections yet — add any sections freely)");
+            }
+            for (const sec of info.sections) {
+              const badge =
+                sec.visibility === "startup"
+                  ? "[startup]"
+                  : sec.visibility === "on-demand"
+                    ? "[on-demand]"
+                    : "[empty, 0t]";
+              io.stdout(`  ## ${sec.heading} ${badge} (${sec.entryCount} entries)`);
+              if (args.full && sec.entries.length > 0) {
+                for (const e of sec.entries) {
+                  io.stdout(`    ${e}`);
+                }
+              }
+            }
+          }
+          io.stdout(
+            `\nPending candidates: ${candidates.length} (run "zhi profile candidates" to inspect; "zhi profile --full" to show all entries)`,
+          );
+        }
+        return 0;
       }
 
       case "ingest": {

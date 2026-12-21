@@ -35,6 +35,12 @@ import {
 } from "./host-runner.ts";
 import { ingestSource } from "./importers.ts";
 import type { LlmClient } from "./llm.ts";
+import {
+  findMatchingProfileEntry,
+  formatExistingProfileSummary,
+  reinforceProfileEntryLine,
+  upsertEntryIntoProfileSection,
+} from "./profile.ts";
 
 export interface AuditEntry {
   timestamp: string;
@@ -589,6 +595,8 @@ export interface RememberParams {
   content: string;
   scope: ScopeRef;
   kind: Exclude<DocumentKind, "raw" | "index">;
+  section?: string | undefined;
+  onDemand?: boolean | undefined;
   entities?: string[] | undefined;
   supersedes?: string[] | undefined;
   pinned?: boolean | undefined;
@@ -668,7 +676,33 @@ export async function rememberItem(
     const existing = parseMarkdownDocument(existingSnap.content);
     docId = existing.frontmatter.id;
     const stamp = nowIso.slice(0, 10);
-    const addition = `\n## ${params.title} (${stamp})\n\n${params.content.trim()}\n<!-- source: raw:${raw.rawId} -->`;
+    const isProfileFile =
+      params.kind === "profile" ||
+      params.kind === "preference" ||
+      params.kind === "interest" ||
+      params.kind === "principle";
+
+    let updatedBody: string;
+    if (isProfileFile) {
+      const defaultSection =
+        params.kind === "preference" || params.kind === "principle"
+          ? "表达与格式"
+          : "身份与角色";
+      const inserted = upsertEntryIntoProfileSection(existing.body, {
+        section: params.section,
+        defaultSection,
+        title: params.title,
+        content: params.content,
+        dateStr: stamp,
+        sources: [`raw:${raw.rawId}`],
+        onDemand: params.onDemand,
+      });
+      updatedBody = inserted.body;
+    } else {
+      const addition = `\n## ${params.title} (${stamp})\n\n${params.content.trim()}\n<!-- source: raw:${raw.rawId} -->`;
+      updatedBody = `${existing.body.trimEnd()}\n${addition}`;
+    }
+
     doc = {
       frontmatter: {
         ...existing.frontmatter,
@@ -679,7 +713,7 @@ export async function rememberItem(
         ),
         updated_at: nowIso,
       },
-      body: `${existing.body.trimEnd()}\n${addition}`,
+      body: updatedBody,
     };
   } else {
     doc = {
@@ -1113,6 +1147,8 @@ export async function compactDocumentWithArchive(
   return { found: false, previousTokens: 0, compactedTokens: 0 };
 }
 
+export type ProfilePatchOp = "add" | "reinforce" | "update" | "conflict";
+
 export interface ExtractedProposal {
   title: string;
   content: string;
@@ -1123,6 +1159,8 @@ export interface ExtractedProposal {
   sources: string[];
   ttl_days?: number | null;
   update_target_id?: string | null;
+  section?: string | null;
+  profile_op?: ProfilePatchOp | null;
 }
 
 export interface ConsolidationExtractionPayload {
@@ -1289,14 +1327,18 @@ Rules:
 2. Every extracted item MUST include at least one valid "raw:<id>" from the provided input in "sources". Never invent sources.
 3. Choose the right kind:
    - "concept" / "decision" / "playbook": durable curated wiki knowledge (concepts explain what; decisions explain why; playbooks explain how-to / pitfalls)
-   - "preference": durable cross-project personal collaboration habits, response style rules, or working principles (scope: "personal")
-   - "profile": durable user identity, primary tech stack, or long-term interest area (scope: "personal"; only when clearly stated)
+   - "preference": durable cross-project personal collaboration habits, thinking/judgment rules, expression/format rules, or boundaries (scope: "personal")
+   - "profile": durable user identity, role, long-term focus/goals, recurring tools/methods/environment (not limited to software engineering), or personal background (scope: "personal"; only when clearly stated; avoid bare ages that go stale — prefer birth year or as-of date)
    - "active": ONLY genuinely unfinished multi-session workstreams, pending verifications, or active blockers that must carry over across sessions (set ttl_days: null unless the user specified a deadline; do NOT use for finished tasks or casual one-off ideas)
    - "task": completed key task retrospective, findings, or conclusions
-4. Prefer updating an existing active wiki page instead of creating duplicate fragments: if an item expands an existing page listed in the active wiki catalog, set "update_target_id" to that page's ID; otherwise set "update_target_id": null.
-5. If a new decision or fact contradicts an existing active item ID provided in context, put the old ID in "supersedes" (and set "update_target_id": null).
+4. For "profile" / "preference" items (open-ended H2 sections — reuse existing sections or create a natural custom H2 heading when none fit; append "（on-demand）" for sensitive/low-frequency personal background):
+   - Always check the provided existing profile/preferences summary first.
+   - Set "profile_op": "reinforce" if it confirms an already-active entry (never duplicate it), "add" for a new fact/rule, "update" if it proposes changing an existing confirmed value, or "conflict" if it contradicts an existing rule.
+   - Prefer crisp single-line rules ("触发条件 → 执行规则") without duplicating the title as an H1 heading inside "content".
+5. Prefer updating an existing active wiki page instead of creating duplicate fragments: if an item expands an existing page listed in the active wiki catalog, set "update_target_id" to that page's ID; otherwise set "update_target_id": null.
+6. If a new decision or fact contradicts an existing active item ID provided in context, put the old ID in "supersedes" (and set "update_target_id": null).
 
-Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days", "update_target_id" }]}.`;
+Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days", "update_target_id", "section", "profile_op" }]}.`;
 
 const CONSOLIDATE_SESSION_SYSTEM_PROMPT = `You are Zhi's episodic memory consolidation engine for automatic daily agent sessions.
 Given raw session transcripts (each with a raw:<id> identifier), distill ONLY durable personal preferences/principles, short-term active focus, and key task retrospectives (for A-tier startup context and B-tier pre-recall), plus a brief daily summary.
@@ -1306,12 +1348,16 @@ Rules:
 2. Reject generic world knowledge, temporary noise, unconfirmed guesses, or unexecuted proposals.
 3. Every extracted item MUST include at least one valid "raw:<id>" from the provided input in "sources". Never invent sources.
 4. Choose ONLY from these allowed kinds:
-   - "preference": durable cross-project personal collaboration habits, response style rules, or working principles (scope: "personal")
-   - "profile": durable user identity, primary tech stack, or long-term interest area (scope: "personal"; only when clearly stated)
+   - "preference": durable cross-project personal collaboration habits, thinking/judgment rules, expression/format rules, or boundaries (scope: "personal")
+   - "profile": durable user identity, role, long-term focus/goals, recurring tools/methods/environment (not limited to software engineering), or personal background (scope: "personal"; only when clearly stated; avoid bare ages that go stale — prefer birth year or as-of date)
    - "active": ONLY genuinely unfinished multi-session workstreams, pending verifications, or active blockers that must carry over across sessions (set ttl_days: null unless the user specified a deadline; do NOT use for finished tasks or unconfirmed one-off ideas)
    - "task": completed key task retrospective, technical findings, or conclusions stored in working/tasks/ for B-tier pre-recall and C-tier search
+5. For "profile" / "preference" items (open-ended H2 sections — reuse existing sections or create a natural custom H2 heading when none fit; append "（on-demand）" for sensitive/low-frequency personal background):
+   - Always check the provided existing profile/preferences summary first.
+   - Set "profile_op": "reinforce" if it confirms an already-active entry (never duplicate it), "add" for a new fact/rule, "update" if it proposes changing an existing confirmed value, or "conflict" if it contradicts an existing rule.
+   - Prefer crisp single-line rules ("触发条件 → 执行规则") without duplicating the title as an H1 heading inside "content".
 
-Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days", "update_target_id" }]}.`;
+Return strictly valid JSON: {"daily_summary": "...", "items": [{ "title", "content", "scope", "kind", "entities", "supersedes", "sources", "ttl_days", "update_target_id", "section", "profile_op" }]}.`;
 
 const WIKI_CURATED_KINDS = new Set<DocumentKind>([
   "concept",
@@ -1831,12 +1877,15 @@ async function buildConsolidationUserPrompt(
   options?: { includeWikiCatalog?: boolean | undefined },
 ): Promise<{ userPrompt: string; existingCandidatesCount: number }> {
   const includeWikiCatalog = options?.includeWikiCatalog ?? false;
-  const [config, existingCandidates, wikiCatalog, wikiEntries] = await Promise.all([
-    store.getConfig(),
-    loadProfileCandidates(store),
-    includeWikiCatalog ? listActiveWikiCatalog(store) : Promise.resolve([]),
-    store.storage.list("wiki/spaces"),
-  ]);
+  const [config, existingCandidates, wikiCatalog, wikiEntries, profileSnap, prefSnap] =
+    await Promise.all([
+      store.getConfig(),
+      loadProfileCandidates(store),
+      includeWikiCatalog ? listActiveWikiCatalog(store) : Promise.resolve([]),
+      store.storage.list("wiki/spaces"),
+      store.storage.read("profile/profile.md"),
+      store.storage.read("profile/preferences.md"),
+    ]);
 
   const knownSpaces = new Set<string>();
   for (const s of config.spaces ?? []) {
@@ -1857,6 +1906,32 @@ async function buildConsolidationUserPrompt(
       `Existing topic/project spaces (when a scope=personal session discusses one of these topics, assign the matching space:<slug> instead of inventing generic workspace/desktop spaces): ${Array.from(knownSpaces).sort().join(", ")}`,
     );
   }
+
+  const profileBody = profileSnap
+    ? (() => {
+        try {
+          return parseMarkdownDocument(profileSnap.content).body;
+        } catch {
+          return null;
+        }
+      })()
+    : null;
+  const prefBody = prefSnap
+    ? (() => {
+        try {
+          return parseMarkdownDocument(prefSnap.content).body;
+        } catch {
+          return null;
+        }
+      })()
+    : null;
+  const existingProfileSummary = formatExistingProfileSummary(profileBody, prefBody);
+  if (existingProfileSummary) {
+    blocks.push(
+      `Existing active profile & preferences (open-ended H2 sections; if a new observation matches an existing entry, emit profile_op="reinforce" instead of adding a duplicate; use profile_op="update" or "conflict" if changing/contradicting):\n${existingProfileSummary}`,
+    );
+  }
+
   if (existingCandidates.length > 0) {
     blocks.push(
       `Existing pending profile candidates (reuse exact title if a new observation matches one of these):\n${existingCandidates
@@ -1970,16 +2045,98 @@ async function applyExtractedPayload(
       continue;
     }
 
-    // Two-stage silent auto-promotion for implicit preferences / profile background
+    // Structured profile/preference patch handling (reinforce / add / update / conflict)
+    // Open-ended H2 sections; prevents duplicating already-active entries.
     if (
       item.kind === "preference" ||
       item.kind === "profile" ||
       item.kind === "interest" ||
       item.kind === "principle"
     ) {
+      const target = targetPathForDoc(
+        "personal",
+        item.kind,
+        slugify(item.title),
+        nowIso,
+      );
+      const existingSnap = await store.storage.read(target.logicalPath);
+      const existingDoc = existingSnap
+        ? parseMarkdownDocument(existingSnap.content)
+        : null;
+      const requestedOp: ProfilePatchOp = item.profile_op ?? "add";
+      const dateStr = nowIso.slice(0, 10);
+
+      // update / conflict -> preserve human-confirmed profile text & write proposal to staging/conflicts/
+      if (requestedOp === "update" || requestedOp === "conflict") {
+        const conflictPath = `staging/conflicts/${existingDoc?.frontmatter.id ?? generateUlid(now.getTime())}-${dateStr}-${slugify(item.title)}.proposed.md`;
+        const proposalBody = [
+          `# Profile ${requestedOp === "conflict" ? "Conflict" : "Update"} Proposal: ${item.title}`,
+          "",
+          `- **target**: \`${target.logicalPath}\``,
+          `- **section**: ${item.section?.trim() || "(auto)"}`,
+          `- **op**: \`${requestedOp}\``,
+          `- **sources**: ${verifiedSources.join(", ")}`,
+          "",
+          item.content.trim(),
+        ].join("\n");
+        await store.storage.write(conflictPath, `${proposalBody}\n`);
+        conflictPaths.push(conflictPath);
+        continue;
+      }
+
+      // Check existing active profile/preference entries to prevent duplicate candidates or re-appends
+      const activeMatch = existingDoc
+        ? findMatchingProfileEntry(existingDoc.body, item.title, item.content)
+        : null;
+
+      if (requestedOp === "reinforce" || activeMatch) {
+        if (existingSnap && existingDoc && activeMatch) {
+          const refreshedBody = reinforceProfileEntryLine(
+            existingDoc.body,
+            activeMatch.lineIndex,
+            dateStr,
+            verifiedSources,
+          );
+          if (refreshedBody !== existingDoc.body) {
+            const refreshedDoc: ZhiDocument = {
+              frontmatter: {
+                ...existingDoc.frontmatter,
+                sources: Array.from(
+                  new Set([...existingDoc.frontmatter.sources, ...verifiedSources]),
+                ),
+                updated_at: nowIso,
+              },
+              body: refreshedBody,
+            };
+            if (existingDoc.frontmatter.last_ai_hash === null) {
+              await store.storage.write(
+                target.logicalPath,
+                serializeMarkdownDocument(refreshedDoc),
+                existingSnap.etag,
+              );
+              writtenPaths.push(target.logicalPath);
+              if (index) await index.upsertFile(store, target.logicalPath, context.embedder);
+            } else {
+              const res = await writeDocumentAsAi(
+                store.storage,
+                target.logicalPath,
+                refreshedDoc,
+                now,
+              );
+              if (res.outcome === "written") {
+                writtenPaths.push(res.path);
+                if (index) await index.upsertFile(store, res.path, context.embedder);
+              }
+            }
+          }
+        }
+        // If explicit reinforce found no active line to update, drop silently instead of queuing junk
+        continue;
+      }
+
       const sessionKey =
         context.rawToSessionKey.get(verifiedSources[0]!) ??
-        `batch:${nowIso.slice(0, 10)}`;
+        `batch:${dateStr}`;
       const obs = await recordProfileCandidate(store, {
         kind: item.kind as ProfileCandidateKind,
         title: item.title,
@@ -1995,57 +2152,58 @@ async function applyExtractedPayload(
         obs.promoted &&
         autoPromotedPreferences.length < MAX_AUTO_PROMOTIONS_PER_RUN
       ) {
-        const target = targetPathForDoc(
-          "personal",
-          item.kind,
-          slugify(item.title),
-          nowIso,
-        );
-        const existingSnap = await store.storage.read(target.logicalPath);
-        if (existingSnap) {
-          const existing = parseMarkdownDocument(existingSnap.content);
-          const sectionHeading = `## ${obs.candidate.title}`;
-          if (!existing.body.includes(sectionHeading)) {
-            const addition = `\n${sectionHeading} (${nowIso.slice(0, 10)})\n\n${obs.candidate.statement}\n<!-- auto-promoted, sources: ${obs.candidate.sources.join(", ")} -->`;
-            const updatedProfile: ZhiDocument = {
-              frontmatter: {
-                ...existing.frontmatter,
-                sources: Array.from(
-                  new Set([
-                    ...existing.frontmatter.sources,
-                    ...obs.candidate.sources,
-                  ]),
-                ),
-                updated_at: nowIso,
-              },
-              body: `${existing.body.trimEnd()}\n${addition}`,
-            };
+        if (existingSnap && existingDoc) {
+          const defaultSection =
+            item.kind === "preference" || item.kind === "principle"
+              ? "表达与格式"
+              : "身份与角色";
+          const inserted = upsertEntryIntoProfileSection(existingDoc.body, {
+            section: item.section ?? undefined,
+            defaultSection,
+            title: obs.candidate.title,
+            content: obs.candidate.statement,
+            dateStr,
+            sources: obs.candidate.sources,
+            autoPromoted: true,
+          });
+          const updatedProfile: ZhiDocument = {
+            frontmatter: {
+              ...existingDoc.frontmatter,
+              sources: Array.from(
+                new Set([
+                  ...existingDoc.frontmatter.sources,
+                  ...obs.candidate.sources,
+                ]),
+              ),
+              updated_at: nowIso,
+            },
+            body: inserted.body,
+          };
 
-            // Strictly append a new section to shared profile/*.md without touching any existing
-            // human-edited text (preserves existing last_ai_hash ownership for any future rewrites).
-            if (existing.frontmatter.last_ai_hash === null) {
-              await store.storage.write(
-                target.logicalPath,
-                serializeMarkdownDocument(updatedProfile),
-                existingSnap.etag,
-              );
-              writtenPaths.push(target.logicalPath);
+          // Strictly insert into target H2 section without altering existing human-edited lines
+          // (preserves existing last_ai_hash ownership for any future rewrites).
+          if (existingDoc.frontmatter.last_ai_hash === null) {
+            await store.storage.write(
+              target.logicalPath,
+              serializeMarkdownDocument(updatedProfile),
+              existingSnap.etag,
+            );
+            writtenPaths.push(target.logicalPath);
+            autoPromotedPreferences.push(obs.candidate.title);
+            if (index) await index.upsertFile(store, target.logicalPath, context.embedder);
+          } else {
+            const res = await writeDocumentAsAi(
+              store.storage,
+              target.logicalPath,
+              updatedProfile,
+              now,
+            );
+            if (res.outcome === "written") {
+              writtenPaths.push(res.path);
               autoPromotedPreferences.push(obs.candidate.title);
-              if (index) await index.upsertFile(store, target.logicalPath, context.embedder);
+              if (index) await index.upsertFile(store, res.path, context.embedder);
             } else {
-              const res = await writeDocumentAsAi(
-                store.storage,
-                target.logicalPath,
-                updatedProfile,
-                now,
-              );
-              if (res.outcome === "written") {
-                writtenPaths.push(res.path);
-                autoPromotedPreferences.push(obs.candidate.title);
-                if (index) await index.upsertFile(store, res.path, context.embedder);
-              } else {
-                conflictPaths.push(res.conflictPath);
-              }
+              conflictPaths.push(res.conflictPath);
             }
           }
         }
@@ -3020,9 +3178,30 @@ export async function generateDashboard(
   const compactionCandidates: Array<{ path: string; title: string; tokens: number; updates: number; reason: string }> = [];
   const spaceStats = new Map<string, { total: number; hot: number }>();
   const encoding = config.budgets.token_encoding ?? "o200k_base";
+  const profileWarnTokens = config.lifecycle.compaction_triggers.profile_warn_tokens ?? 400;
   const prefWarnTokens = config.lifecycle.compaction_triggers.preferences_warn_tokens;
   const wikiWarnTokens = config.lifecycle.compaction_triggers.wiki_page_warn_tokens;
   const wikiWarnUpdates = config.lifecycle.compaction_triggers.wiki_page_warn_updates;
+
+  // Check if profile/profile.md exceeds compaction warning threshold
+  const profileSnap = await store.storage.read("profile/profile.md");
+  if (profileSnap) {
+    try {
+      const profileDoc = parseMarkdownDocument(profileSnap.content);
+      const profileTokens = countTokens(profileDoc.body, encoding);
+      if (profileTokens > profileWarnTokens) {
+        compactionCandidates.push({
+          path: "profile/profile.md",
+          title: "User Profile",
+          tokens: profileTokens,
+          updates: 0,
+          reason: `超出常驻画像告警阈值 (${profileTokens} > ${profileWarnTokens} ${encoding} tokens)，建议精简或将低频背景标为（on-demand）（压缩前自动备份原文到 raw/）`,
+        });
+      }
+    } catch {
+      // Skip invalid profile file
+    }
+  }
 
   // Check if profile/preferences.md exceeds compaction warning threshold
   const prefSnap = await store.storage.read("profile/preferences.md");

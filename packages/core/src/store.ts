@@ -64,6 +64,7 @@ export const DEFAULT_CONFIG: ZhiConfig = {
     daily_archive_days: 30,
     wiki_orphan_archive_days: 365,
     compaction_triggers: {
+      profile_warn_tokens: 400,
       preferences_warn_tokens: 800,
       wiki_page_warn_tokens: 3500,
       wiki_page_warn_updates: 5,
@@ -312,7 +313,19 @@ export class ZhiStore {
           body: [
             "# User Profile",
             "",
-            "<!-- Basic personal background, primary tech stack, and long-term interests. -->",
+            "<!-- Open-ended structure: add, rename, or remove H2 sections freely. Empty sections cost 0 tokens at startup; sections titled with （on-demand） or (on-demand) are omitted from A-tier startup context and read only via zhi_read. -->",
+            "",
+            "## 身份与角色",
+            "<!-- 称呼、所在领域或角色 -->",
+            "",
+            "## 长期关注与目标",
+            "<!-- 持续投入的主题、专业领域或阶段性目标 -->",
+            "",
+            "## 常用工具与环境",
+            "<!-- 跨场景稳定使用的软件、平台、语言、设备或工作方法（不限于编程） -->",
+            "",
+            "## 个人背景（on-demand）",
+            "<!-- 较私密或低频的背景信息；默认不注入每轮 A 档上下文 -->",
           ].join("\n"),
         }),
       },
@@ -324,7 +337,20 @@ export class ZhiStore {
           kind: "preference",
           pinned: true,
           nowIso,
-          body: "# Preferences\n\n<!-- Stable personal collaboration preferences, style rules, and working principles. -->",
+          body: [
+            "# Preferences",
+            "",
+            "<!-- Open-ended structure: add, rename, or remove H2 sections freely. Prefer crisp single-line rules (触发条件 → 执行规则). Empty sections cost 0 tokens at startup; sections titled with （on-demand） or (on-demand) are read only on demand. -->",
+            "",
+            "## 思考与判断",
+            "<!-- 如何分析问题、给建议、处理不确定性与反方证据 -->",
+            "",
+            "## 表达与格式",
+            "<!-- 语气、结构、详略与固定输出格式 -->",
+            "",
+            "## 协作与边界",
+            "<!-- 何时直接执行、何时先确认、授权与隐私红线 -->",
+          ].join("\n"),
         }),
       },
       {
@@ -473,6 +499,9 @@ export class ZhiStore {
           parsed.loop?.cold_retire_days ??
           DEFAULT_CONFIG.lifecycle.wiki_orphan_archive_days,
         compaction_triggers: {
+          profile_warn_tokens:
+            parsed.lifecycle?.compaction_triggers?.profile_warn_tokens ??
+            DEFAULT_CONFIG.lifecycle.compaction_triggers.profile_warn_tokens,
           preferences_warn_tokens:
             parsed.lifecycle?.compaction_triggers?.preferences_warn_tokens ??
             DEFAULT_CONFIG.lifecycle.compaction_triggers.preferences_warn_tokens,

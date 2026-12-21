@@ -9,6 +9,7 @@ import {
 import type { EmbeddingProvider, ZhiIndex } from "@zhi/index-sqlite";
 import { DEFAULT_HARNESS_RUNNERS } from "./host-runner.ts";
 import { countPendingInboxByHarness } from "./operations.ts";
+import { filterProfileSectionsForStartup } from "./profile.ts";
 
 export interface StartupContextOptions {
   currentSpace?: ScopeRef | undefined;
@@ -715,10 +716,11 @@ export async function assembleStartupContext(
   };
 
   // 1. Profile bucket (profile/profile.md + profile/preferences.md share the isolated profile quota)
+  // Empty H2 sections and （on-demand）/(on-demand) sections are omitted from A-tier startup context.
   const profileBody = await readActiveDoc("profile/profile.md");
   const prefBody = await readActiveDoc("profile/preferences.md");
-  const profileClean = profileBody ? cleanBody(profileBody) : "";
-  const prefClean = prefBody ? cleanBody(prefBody) : "";
+  const profileClean = profileBody ? filterProfileSectionsForStartup(profileBody) : "";
+  const prefClean = prefBody ? filterProfileSectionsForStartup(prefBody) : "";
   const hasProfile = hasSubstantiveContent(profileClean);
   const hasPref = hasSubstantiveContent(prefClean);
 

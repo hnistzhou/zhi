@@ -5,5 +5,6 @@ export * from "./host-runner.ts";
 export * from "./importers.ts";
 export * from "./llm.ts";
 export * from "./operations.ts";
+export * from "./profile.ts";
 export * from "./schedule.ts";
 export * from "./setup.ts";

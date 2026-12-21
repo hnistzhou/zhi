@@ -211,6 +211,17 @@ export const CONSOLIDATION_SESSION_JSON_SCHEMA: Record<string, unknown> = {
           sources: { type: "array", items: { type: "string" } },
           ttl_days: { type: ["integer", "null"] },
           update_target_id: { type: "null" },
+          section: {
+            type: ["string", "null"],
+            description:
+              "For profile/preference items only: target H2 heading (reuse existing or create a custom heading freely; append （on-demand） for sensitive/low-frequency personal background).",
+          },
+          profile_op: {
+            type: ["string", "null"],
+            enum: ["add", "reinforce", "update", "conflict", null],
+            description:
+              "For profile/preference items only: reinforce (matches existing active entry), add (new fact/rule), update (propose changing existing value), or conflict (contradicts existing rule).",
+          },
         },
       },
     },
@@ -264,6 +275,17 @@ export const CONSOLIDATION_JSON_SCHEMA: Record<string, unknown> = {
           sources: { type: "array", items: { type: "string" } },
           ttl_days: { type: ["integer", "null"] },
           update_target_id: { type: ["string", "null"] },
+          section: {
+            type: ["string", "null"],
+            description:
+              "For profile/preference items only: target H2 heading (reuse existing or create a custom heading freely; append （on-demand） for sensitive/low-frequency personal background).",
+          },
+          profile_op: {
+            type: ["string", "null"],
+            enum: ["add", "reinforce", "update", "conflict", null],
+            description:
+              "For profile/preference items only: reinforce (matches existing active entry), add (new fact/rule), update (propose changing existing value), or conflict (contradicts existing rule).",
+          },
         },
       },
     },

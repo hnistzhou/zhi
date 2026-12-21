@@ -114,6 +114,7 @@ export interface StartupSectionBudgets {
 }
 
 export interface CompactionTriggersConfig {
+  profile_warn_tokens?: number | undefined;
   preferences_warn_tokens: number;
   wiki_page_warn_tokens: number;
   wiki_page_warn_updates: number;

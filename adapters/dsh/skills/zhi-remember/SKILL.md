@@ -1,6 +1,6 @@
 ---
 name: zhi-remember
-description: Save a confirmed user profile item or preference to profile/, update active focus, or promote/distill a human-approved concept, decision, or playbook into zhi's curated LLM-Wiki.
+description: Save a confirmed user profile item or preference to profile/ (open-ended H2 sections), update active focus, or promote/distill a human-approved concept, decision, or playbook into zhi's curated LLM-Wiki.
 ---
 
 # Zhi Remember (`/zhi-remember`)
@@ -10,13 +10,18 @@ Use when the user asks to remember a profile detail or preference, record an ong
 ## Procedure
 
 1. Identify the right `kind` and `scope`:
-   - `profile`: user identity, primary tech stack, and long-term interest areas (`scope: "personal"`, writes to `profile/profile.md`).
-   - `preference`: cross-project collaboration rules, response style, and working principles (`scope: "personal"`, writes to `profile/preferences.md`).
+   - `profile`: durable user identity, role, long-term focus/goals, recurring tools/methods/environment (not limited to software engineering), personal background, or any custom dimension (`scope: "personal"`, writes to `profile/profile.md`).
+   - `preference`: cross-project thinking/judgment rules, expression/format rules, collaboration boundaries, or any custom preference dimension (`scope: "personal"`, writes to `profile/preferences.md`).
    - `active`: ongoing multi-session focus (`working/active.md`).
    - `concept`, `decision`, `playbook`: curated LLM-Wiki page (`scope: "space:<slug>"` or `"personal"`).
-2. **Promoting a `working/tasks/` entry (or deep discussion) into `wiki/` (Draft-First Quality Gate)**:
+2. **Open-ended `profile/` & `preferences/` conventions (not limited to default headings)**:
+   - Run `zhi profile` (or read `profile/profile.md` / `profile/preferences.md`) when unsure what sections already exist.
+   - Pass `section` to `zhi_remember` (or `--section` to `zhi profile add`) to place the entry under the matching existing H2 heading, **or create a new custom H2 heading freely** (e.g., `写作风格`, `决策准则`, `健康与作息`, `编码规范`).
+   - Pass `on_demand: true` (or append `（on-demand）` to `section`) for sensitive or low-frequency personal background so it stays searchable via `zhi_read` without being injected into every A-tier startup prompt. Empty H2 sections cost 0 tokens at startup.
+   - Write crisp, single-line rules (`触发条件 → 执行规则`), do **not** repeat the entry title as a leading `# ` heading inside `content`, and avoid bare ages/snapshots that go stale (prefer birth year or `verified: YYYY-MM-DD`).
+3. **Promoting a `working/tasks/` entry (or deep discussion) into `wiki/` (Draft-First Quality Gate)**:
    - First read the original task (`zhi_read`) and its cited `raw:<id>` source if needed, and check existing pages in the target space (`zhi_search`) for `[[wikilinks]]` or duplicates.
    - **Draft first & wait for confirmation**: organize and present the complete proposed Wiki Markdown document (target `scope`, `kind`, `title`, `[[wikilinks]]`, and full structured body) to the user for review. **Do NOT write to `wiki/` until the user explicitly confirms or revises the draft.**
    - After user confirmation, call `zhi_remember` with the approved content, passing the old task ID in `supersedes` so the promoted task exits default search and avoids duplicate recall.
-3. For simple explicit preferences/profile items/active items, call `zhi_remember` directly with a concise `title`, structured Markdown `content`, `kind`, and `scope` (passing `supersedes` if replacing an older decision/page).
-4. Confirm in 1 line where the entry was written (path and ID).
+4. For simple explicit preferences/profile items/active items, call `zhi_remember` directly with a concise `title`, clean Markdown `content`, `kind`, `scope`, and optional `section` / `on_demand` (passing `supersedes` if replacing an older decision/page).
+5. Confirm in 1 line where the entry was written (path, section if profile/preference, and ID).
