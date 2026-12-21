@@ -100,6 +100,7 @@ export interface ReadDocumentOptions {
   recordRecall?: boolean | undefined;
   now?: Date | undefined;
   maxTokens?: number | undefined;
+  indexMaxTokens?: number | undefined;
   offsetChars?: number | undefined;
   section?: string | undefined;
   encoding?: TokenEncoding | undefined;
@@ -1223,8 +1224,15 @@ export class ZhiIndex {
     let truncated = sliceStart > 0 || sliceEnd < totalChars;
     let nextOffsetChars: number | null = sliceEnd < totalChars ? sliceEnd : null;
 
-    if (typeof options?.maxTokens === "number" && options.maxTokens > 0) {
-      const cut = truncateToTokenBudget(rawSlice, options.maxTokens, encoding);
+    const effectiveMaxTokens =
+      doc.kind === "index" &&
+      typeof options?.indexMaxTokens === "number" &&
+      options.indexMaxTokens > 0
+        ? options.indexMaxTokens
+        : options?.maxTokens;
+
+    if (typeof effectiveMaxTokens === "number" && effectiveMaxTokens > 0) {
+      const cut = truncateToTokenBudget(rawSlice, effectiveMaxTokens, encoding);
       returnedBody = cut.text;
       returnedTokens = cut.tokens;
       if (cut.truncated) {

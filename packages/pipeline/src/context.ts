@@ -242,6 +242,334 @@ function formatFoldedActive(
   };
 }
 
+interface ParsedSpaceCatalog {
+  space: string;
+  totalPages: number;
+  hotCount: number;
+  hotTitles: string[];
+  coldTopics: string[];
+}
+
+function extractLinkShortTitle(bulletLine: string): string | null {
+  const wikiMatch = /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/.exec(bulletLine);
+  if (wikiMatch) {
+    const rawTarget = wikiMatch[1]!.trim();
+    const alias = wikiMatch[2]?.trim();
+    if (alias) return alias;
+    const base = rawTarget.split("/").pop() ?? rawTarget;
+    return base.replace(/\.md$/i, "").trim();
+  }
+  const stripped = bulletLine
+    .replace(/^- (?:\[[^\]]+\]\s*)+/, "")
+    .trim();
+  return stripped || null;
+}
+
+function extractBacktickTags(line: string): string[] {
+  const tags: string[] = [];
+  for (const m of line.matchAll(/`([^`]+)`/g)) {
+    const t = m[1]?.trim();
+    if (t) tags.push(t);
+  }
+  return tags;
+}
+
+function normalizeTopicKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function parseRootWikiIndexCatalog(body: string): ParsedSpaceCatalog[] {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const spaces: ParsedSpaceCatalog[] = [];
+  let cur: ParsedSpaceCatalog | null = null;
+  let subMode: "none" | "hot" | "cold" = "none";
+  let extraTags: string[] = [];
+
+  const finalizeCur = () => {
+    if (!cur) return;
+    // Merge cold page titles + extra tags (deduplicated by normalized phrase & excluding hot titles)
+    const hotKeys = cur.hotTitles.map(normalizeTopicKey);
+    const seenKeys: string[] = [...hotKeys];
+    const mergedCold: string[] = [];
+    for (const candidate of [...cur.coldTopics, ...extraTags]) {
+      const k = normalizeTopicKey(candidate);
+      if (!k) continue;
+      if (seenKeys.some((s) => s === k || s.includes(k) || k.includes(s))) continue;
+      seenKeys.push(k);
+      mergedCold.push(candidate);
+    }
+    cur.coldTopics = mergedCold;
+    if (cur.totalPages === 0) {
+      cur.totalPages = cur.hotTitles.length + cur.coldTopics.length;
+    }
+    if (cur.hotCount === 0) {
+      cur.hotCount = cur.hotTitles.length;
+    }
+    spaces.push(cur);
+    cur = null;
+    extraTags = [];
+    subMode = "none";
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const spaceHdr = /^##\s+Space:\s+([a-z0-9._-]+)(?:\s*\((\d+)\s+pages?,\s*(\d+)\s+hot\))?/i.exec(
+      line,
+    );
+    if (spaceHdr) {
+      finalizeCur();
+      cur = {
+        space: spaceHdr[1]!.toLowerCase(),
+        totalPages: spaceHdr[2] ? Number(spaceHdr[2]) : 0,
+        hotCount: spaceHdr[3] ? Number(spaceHdr[3]) : 0,
+        hotTitles: [],
+        coldTopics: [],
+      };
+      continue;
+    }
+    if (line.startsWith("## ")) {
+      finalizeCur();
+      continue;
+    }
+    if (!cur) continue;
+
+    if (/^###\s+Hot/i.test(line)) {
+      subMode = "hot";
+      continue;
+    }
+    if (/^###\s+Cold/i.test(line)) {
+      subMode = "cold";
+      continue;
+    }
+    if (line.startsWith("- **tags**:")) {
+      extraTags.push(...extractBacktickTags(line));
+      continue;
+    }
+    if (line.startsWith("- [")) {
+      const title = extractLinkShortTitle(line);
+      if (!title) continue;
+      if (subMode === "cold") {
+        cur.coldTopics.push(title);
+      } else {
+        cur.hotTitles.push(title);
+      }
+    }
+  }
+  finalizeCur();
+  return spaces;
+}
+
+function parseSingleSpaceIndexCatalog(space: string, body: string): ParsedSpaceCatalog | null {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const hotTitles: string[] = [];
+  const coldTopics: string[] = [];
+  const extraTags: string[] = [];
+  let totalPages = 0;
+  let hotCount = 0;
+  let subMode: "hot" | "cold" = "hot";
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const statsMatch = /\*\*stats\*\*:\s*(\d+)\s+pages?\s*\((\d+)\s+hot/i.exec(line);
+    if (statsMatch) {
+      totalPages = Number(statsMatch[1]);
+      hotCount = Number(statsMatch[2]);
+      continue;
+    }
+    if (/^##\s+Hot/i.test(line)) {
+      subMode = "hot";
+      continue;
+    }
+    if (/^##\s+Cold/i.test(line)) {
+      subMode = "cold";
+      continue;
+    }
+    if (line.includes("**tags")) {
+      extraTags.push(...extractBacktickTags(line));
+      continue;
+    }
+    if (line.startsWith("- [") || line.startsWith("- [[")) {
+      const title = extractLinkShortTitle(line);
+      if (!title) continue;
+      if (subMode === "cold") coldTopics.push(title);
+      else hotTitles.push(title);
+    }
+  }
+
+  if (hotTitles.length === 0 && coldTopics.length === 0 && extraTags.length === 0) {
+    return null;
+  }
+  const hotKeys = hotTitles.map(normalizeTopicKey);
+  const seenKeys: string[] = [...hotKeys];
+  const mergedCold: string[] = [];
+  for (const c of [...coldTopics, ...extraTags]) {
+    const k = normalizeTopicKey(c);
+    if (!k) continue;
+    if (seenKeys.some((s) => s === k || s.includes(k) || k.includes(s))) continue;
+    seenKeys.push(k);
+    mergedCold.push(c);
+  }
+  return {
+    space,
+    totalPages: totalPages || hotTitles.length + mergedCold.length,
+    hotCount: hotCount || hotTitles.length,
+    hotTitles,
+    coldTopics: mergedCold,
+  };
+}
+
+/**
+ * Render the high-density A-tier Wiki Routing Card (strictly <= budgetTokens real BPE tokens).
+ * - Places retrieval guidance at top (prefer zhi_search / zhi_read(section) / grep&glob instead of full loads).
+ * - Guarantees every space (up to 10) gets a fair floor so cold docs and smaller spaces never starve.
+ * - Dynamically fills remaining budget with additional hot titles & cold topic anchors.
+ */
+function buildWikiRoutingCard(
+  catalogs: ParsedSpaceCatalog[],
+  currentSlug: string | null,
+  budgetTokens: number,
+  encoding: TokenEncoding,
+): { text: string; truncated: boolean; omittedTokens: number } {
+  const ordered = [...catalogs].sort((a, b) => {
+    const aCur = currentSlug !== null && a.space === currentSlug;
+    const bCur = currentSlug !== null && b.space === currentSlug;
+    if (aCur !== bCur) return aCur ? -1 : 1;
+    if (b.hotCount !== a.hotCount) return b.hotCount - a.hotCount;
+    if (b.totalPages !== a.totalPages) return b.totalPages - a.totalPages;
+    return a.space.localeCompare(b.space);
+  });
+
+  const maxSpaces = 10;
+  const shown = ordered.slice(0, maxSpaces);
+  const omittedSpaces = ordered.length - shown.length;
+
+  const routeGuide =
+    'Route: prefer `zhi_search(query, scope?)` (semantic + filters retired/raw) or `zhi_read("wiki/index.md", section="<space>")` for full catalog (up to 10k). If this host can read `~/.zhi/wiki`, use `grep`/`glob` on paths/tags instead of loading full files.';
+
+  // Track how many hot & cold items each space currently displays
+  const state = shown.map((c) => ({
+    cat: c,
+    hotShown: 0,
+    coldShown: 0,
+  }));
+
+  const renderCard = (): string => {
+    const lines: string[] = [routeGuide, ""];
+    for (const s of state) {
+      const { cat, hotShown, coldShown } = s;
+      const hotList = cat.hotTitles.slice(0, hotShown);
+      const coldList = cat.coldTopics.slice(0, coldShown);
+      const remHot = Math.max(0, cat.hotTitles.length - hotList.length);
+      const remCold = Math.max(0, cat.coldTopics.length - coldList.length);
+      const remTotal = remHot + remCold;
+
+      lines.push(`- **space:${cat.space}** (${cat.totalPages}p, ${cat.hotCount} hot)`);
+      if (hotList.length > 0) {
+        lines.push(`  - Hot: ${hotList.join(" · ")}`);
+      }
+      if (coldList.length > 0) {
+        const suffix =
+          remTotal > 0
+            ? ` · …(+${remTotal} more; grep \`~/.zhi/wiki/spaces/${cat.space}/_index.md\` or \`zhi_read("wiki/index.md", section="${cat.space}")\`)`
+            : "";
+        lines.push(`  - Cold/More: ${coldList.join(" · ")}${suffix}`);
+      } else if (remTotal > 0) {
+        lines.push(
+          `  - …(+${remTotal} more; grep \`~/.zhi/wiki/spaces/${cat.space}/_index.md\` or \`zhi_read("wiki/index.md", section="${cat.space}")\`)`,
+        );
+      }
+    }
+    if (omittedSpaces > 0) {
+      lines.push(
+        "",
+        `…[truncated: +${omittedSpaces} more space(s) in wiki/index.md; call zhi_read("wiki/index.md") or grep ~/.zhi/wiki/index.md]`,
+      );
+    }
+    return lines.join("\n");
+  };
+
+  // Compute ideal full-coverage tokens (for omittedTokens telemetry)
+  const fullStateText = (() => {
+    for (const s of state) {
+      s.hotShown = Math.min(5, s.cat.hotTitles.length);
+      s.coldShown = s.cat.coldTopics.length;
+    }
+    return renderCard();
+  })();
+  const fullTokens = countTokens(fullStateText, encoding);
+  if (fullTokens <= budgetTokens && omittedSpaces === 0) {
+    return { text: fullStateText, truncated: false, omittedTokens: 0 };
+  }
+
+  // Elastic round-robin budget filling under strict real-token cap:
+  // Phase 1: Floor hot (up to 3 per space), Phase 2: Floor cold (up to 6 per space),
+  // Phase 3: Expand hot (up to 5 per space), Phase 4: Round-robin remaining cold topics.
+  for (const s of state) {
+    s.hotShown = 0;
+    s.coldShown = 0;
+  }
+
+  const tryIncrement = (
+    pick: (s: (typeof state)[number]) => boolean,
+    apply: (s: (typeof state)[number]) => void,
+    revert: (s: (typeof state)[number]) => void,
+  ): void => {
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const s of state) {
+        if (!pick(s)) continue;
+        apply(s);
+        if (countTokens(renderCard(), encoding) <= budgetTokens) {
+          progressed = true;
+        } else {
+          revert(s);
+        }
+      }
+    }
+  };
+
+  tryIncrement(
+    (s) => s.hotShown < Math.min(3, s.cat.hotTitles.length),
+    (s) => s.hotShown++,
+    (s) => s.hotShown--,
+  );
+  tryIncrement(
+    (s) => s.coldShown < Math.min(6, s.cat.coldTopics.length),
+    (s) => s.coldShown++,
+    (s) => s.coldShown--,
+  );
+  tryIncrement(
+    (s) => s.hotShown < Math.min(5, s.cat.hotTitles.length),
+    (s) => s.hotShown++,
+    (s) => s.hotShown--,
+  );
+  tryIncrement(
+    (s) => s.coldShown < s.cat.coldTopics.length,
+    (s) => s.coldShown++,
+    (s) => s.coldShown--,
+  );
+
+  const finalText = renderCard();
+  const usedTokens = countTokens(finalText, encoding);
+  const anyOmitted =
+    omittedSpaces > 0 ||
+    state.some(
+      (s) =>
+        s.hotShown < Math.min(5, s.cat.hotTitles.length) ||
+        s.coldShown < s.cat.coldTopics.length,
+    );
+
+  return {
+    text: finalText,
+    truncated: anyOmitted,
+    omittedTokens: anyOmitted ? Math.max(1, fullTokens - usedTokens) : 0,
+  };
+}
+
 /**
  * Assemble a strictly budgeted startup context block with independent per-section real-token
  * quotas (no cascading starvation) and explicit truncation notices.
@@ -524,12 +852,48 @@ export async function assembleStartupContext(
     );
   }
 
-  // 4. Wiki navigation map (guaranteed its own quota — never starved by profile/active!):
-  //    Try current space's _index.md first; if absent/empty (regardless of harness or cwd),
-  //    universally fall back to top-level wiki/index.md so the agent always sees all wiki spaces.
+  // 4. Wiki Routing Card (guaranteed its own 800t quota — never starved by profile/active!):
+  //    Disk wiki/index.md & space _index.md hold full active catalogs (up to 10k tokens);
+  //    A-tier renders a high-density routing card (space headers + Hot + Cold/More topics + grep/search guide).
   const slug = spaceSlug(options.currentSpace);
-  let injectedSpaceMap = false;
+  const rootIdxBody = await readActiveDoc("wiki/index.md");
+  const parsedSpaces = rootIdxBody ? parseRootWikiIndexCatalog(cleanBody(rootIdxBody)) : [];
+
+  let currentSpaceFound = false;
   if (slug) {
+    if (parsedSpaces.some((s) => s.space === slug)) {
+      currentSpaceFound = true;
+    } else {
+      const subIdxBody = await readActiveDoc(`wiki/spaces/${slug}/_index.md`);
+      if (subIdxBody && hasSubstantiveContent(cleanBody(subIdxBody))) {
+        const parsedSub = parseSingleSpaceIndexCatalog(slug, cleanBody(subIdxBody));
+        if (parsedSub) {
+          parsedSpaces.unshift(parsedSub);
+          currentSpaceFound = true;
+        }
+      }
+    }
+  }
+
+  if (parsedSpaces.length > 0) {
+    const mapLogicalPath =
+      slug && currentSpaceFound ? `wiki/spaces/${slug}/_index.md` : "wiki/index.md";
+    const mapTitle =
+      slug && currentSpaceFound ? `Wiki Routing Map (${slug} + all spaces)` : "Wiki Routing Map";
+    const headingOverhead = countTokens(`\n### ${mapTitle} (${mapLogicalPath})\n`, encoding);
+    const cardBudget = Math.max(40, quotas.space_index - headingOverhead);
+    const card = buildWikiRoutingCard(parsedSpaces, slug, cardBudget, encoding);
+    pushBucketSection(
+      "space_index",
+      mapLogicalPath,
+      mapTitle,
+      card.text,
+      quotas.space_index,
+      'call zhi_search(query) or zhi_read("wiki/index.md", section="<space>") to expand',
+      card,
+    );
+  } else if (slug) {
+    // Backwards-compatible fallback for minimal custom _index.md files without standard headings
     const idxPath = `wiki/spaces/${slug}/_index.md`;
     const idxBody = await readActiveDoc(idxPath);
     if (idxBody && hasSubstantiveContent(cleanBody(idxBody))) {
@@ -541,21 +905,16 @@ export async function assembleStartupContext(
         quotas.space_index,
         `call zhi_search(query="<topic>", scope="space:${slug}") to browse full space`,
       );
-      injectedSpaceMap = true;
     }
-  }
-  if (!injectedSpaceMap) {
-    const rootIdxBody = await readActiveDoc("wiki/index.md");
-    if (rootIdxBody && hasSubstantiveContent(cleanBody(rootIdxBody))) {
-      pushBucketSection(
-        "space_index",
-        "wiki/index.md",
-        "Wiki Map (all spaces)",
-        rootIdxBody,
-        quotas.space_index,
-        'call zhi_read("wiki/spaces/<space>/_index.md") or zhi_search(query="<topic>") to browse',
-      );
-    }
+  } else if (rootIdxBody && hasSubstantiveContent(cleanBody(rootIdxBody))) {
+    pushBucketSection(
+      "space_index",
+      "wiki/index.md",
+      "Wiki Map (all spaces)",
+      rootIdxBody,
+      quotas.space_index,
+      'call zhi_read("wiki/index.md", section="<space>") or zhi_search(query="<topic>") to browse',
+    );
   }
 
   // 5. Pending in-host consolidation reminder (guaranteed notice quota)

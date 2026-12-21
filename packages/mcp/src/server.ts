@@ -343,10 +343,14 @@ export async function callMcpTool(
           await ctx.index.reindex(ctx.store);
         }
         const cfg = await ctx.store.getConfig();
-        const maxTokens =
-          typeof args.max_tokens === "number" && args.max_tokens > 0
-            ? args.max_tokens
-            : cfg.budgets.read_default_max_tokens;
+        const hasExplicitMax =
+          typeof args.max_tokens === "number" && args.max_tokens > 0;
+        const maxTokens = hasExplicitMax
+          ? (args.max_tokens as number)
+          : cfg.budgets.read_default_max_tokens;
+        const indexMaxTokens = hasExplicitMax
+          ? undefined
+          : cfg.budgets.read_index_max_tokens;
         const offsetChars =
           typeof args.offset_chars === "number" && args.offset_chars >= 0
             ? args.offset_chars
@@ -357,6 +361,7 @@ export async function callMcpTool(
             : undefined;
         const doc = ctx.index.readDocument(target, {
           maxTokens,
+          indexMaxTokens,
           offsetChars,
           section,
           encoding: cfg.budgets.token_encoding,

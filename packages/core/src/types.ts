@@ -142,6 +142,7 @@ export interface ZhiConfig {
     search_default_top_k: number;
     search_card_max_refs: number;
     read_default_max_tokens: number;
+    read_index_max_tokens: number;
     active_default_ttl_days: number;
   };
   capture: {

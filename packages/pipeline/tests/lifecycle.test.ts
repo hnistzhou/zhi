@@ -151,12 +151,18 @@ describe("L3-004: Hot/Cold Lifecycle, Update-in-Place, Orphan Retirement & Dashb
       await refreshWikiIndexes(store, index, now);
       const subIdx = await store.storage.read("wiki/spaces/zhi/_index.md");
       expect(subIdx).not.toBeNull();
-      const bulletLines = subIdx!.content
+      const hotSection = subIdx!.content.split("## Cold / More")[0] ?? "";
+      const coldSection = subIdx!.content.split("## Cold / More")[1] ?? "";
+      const hotBullets = hotSection
         .split("\n")
         .filter((l) => l.trim().startsWith("- ["));
-      expect(bulletLines.length).toBe(3);
-      expect(bulletLines[0]).toContain("Pinned Foundation Rule");
-      expect(subIdx!.content).toContain("另有 2 篇历史或低频页");
+      const coldBullets = coldSection
+        .split("\n")
+        .filter((l) => l.trim().startsWith("- ["));
+      // ## Hot caps to index_hot_limit=3 (pinned first), while ## Cold / More preserves remaining 2 active pages on disk (up to 10k)
+      expect(hotBullets.length).toBe(3);
+      expect(hotBullets[0]).toContain("Pinned Foundation Rule");
+      expect(coldBullets.length).toBe(2);
     } finally {
       index.close();
     }
@@ -520,16 +526,33 @@ describe("L3-004: Hot/Cold Lifecycle, Update-in-Place, Orphan Retirement & Dashb
       const topIndex = (await store.storage.read("wiki/index.md"))!.content;
       const spaceIndex = (await store.storage.read("wiki/spaces/ai-engineering/_index.md"))!.content;
 
-      // Top-level wiki/index.md includes hot page link AND cold-page coverage tags
+      // Top-level wiki/index.md includes full Hot + Cold / More sections AND cold-page coverage tags
       expect(topIndex).toContain("Hot Context Engineering Guide");
+      expect(topIndex).toContain("## Space: ai-engineering");
+      expect(topIndex).toContain("### Cold / More");
       expect(topIndex).toContain("**tags**:");
       expect(topIndex).toContain("`wasm-quickjs-sandbox`");
       expect(topIndex).toContain("`prompt-caching-deep-dive`");
 
-      // Per-space _index.md also surfaces cold-page coverage tags above hot links
+      // Per-space _index.md also surfaces cold-page coverage tags AND full Cold / More section
       expect(spaceIndex).toContain("**tags (含冷页覆盖)**:");
+      expect(spaceIndex).toContain("## Cold / More");
       expect(spaceIndex).toContain("`wasm-quickjs-sandbox`");
       expect(spaceIndex).toContain("`prompt-caching-deep-dive`");
+
+      // A-tier startup context renders the dense Routing Card (<= 800t) with Route guidance + Hot + Cold/More
+      const { assembleStartupContext } = await import("../src/context.ts");
+      const startup = await assembleStartupContext(store, {
+        currentSpace: "space:unrelated-dir",
+        now,
+      });
+      expect(startup.text).toContain("Route: prefer `zhi_search");
+      expect(startup.text).toContain("grep`/`glob");
+      expect(startup.text).toContain("Hot Context Engineering Guide");
+      expect(startup.text).toContain("Wasm QuickJS Sandbox");
+      expect(startup.text).toContain("Prompt Caching Deep Dive");
+      const mapStat = startup.sectionStats.find((s) => s.bucket === "space_index");
+      expect(mapStat?.tokens).toBeLessThanOrEqual(800);
     } finally {
       index.close();
     }

@@ -686,6 +686,10 @@ export async function runCli(
             maxTokens: args.full
               ? undefined
               : (args.maxTokens ?? cfg.budgets.read_default_max_tokens),
+            indexMaxTokens:
+              args.full || args.maxTokens !== undefined
+                ? undefined
+                : cfg.budgets.read_index_max_tokens,
             offsetChars: args.offsetChars,
             section: args.section,
             encoding: cfg.budgets.token_encoding,

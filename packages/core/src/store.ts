@@ -28,17 +28,18 @@ export const DEFAULT_CONFIG: ZhiConfig = {
   },
   budgets: {
     token_encoding: "o200k_base",
-    startup_inject_tokens: 2200,
+    startup_inject_tokens: 2500,
     startup_sections: {
       profile_tokens: 800,
       active_tokens: 350,
       daily_tokens: 350,
-      space_index_tokens: 500,
+      space_index_tokens: 800,
       notice_tokens: 120,
     },
     search_default_top_k: 6,
     search_card_max_refs: 5,
     read_default_max_tokens: 2500,
+    read_index_max_tokens: 10000,
     active_default_ttl_days: 14,
   },
   capture: {
@@ -420,6 +421,9 @@ export class ZhiStore {
         read_default_max_tokens:
           parsed.budgets?.read_default_max_tokens ??
           DEFAULT_CONFIG.budgets.read_default_max_tokens,
+        read_index_max_tokens:
+          parsed.budgets?.read_index_max_tokens ??
+          DEFAULT_CONFIG.budgets.read_index_max_tokens,
         active_default_ttl_days:
           parsed.budgets?.active_default_ttl_days ??
           DEFAULT_CONFIG.budgets.active_default_ttl_days,

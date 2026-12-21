@@ -386,17 +386,12 @@ export async function refreshWikiIndexes(
   };
 
   const nowIso = now.toISOString();
-  const topLines: string[] = ["# Zhi Wiki Index", "", "## Spaces"];
+  const encoding = config.budgets.token_encoding ?? "o200k_base";
+  const diskIndexCapTokens = Math.max(
+    1000,
+    config.budgets.read_index_max_tokens ?? 10000,
+  );
   const sortedSpaces = Array.from(spaces.entries()).sort();
-  const nonGeneralCount = sortedSpaces.filter(([sp]) => sp !== "general").length;
-  const topHotPerSpace = Math.max(
-    2,
-    Math.min(3, Math.floor(hotLimit / Math.max(1, nonGeneralCount))),
-  );
-  const topTagsPerSpace = Math.max(
-    4,
-    Math.min(8, Math.floor(16 / Math.max(1, nonGeneralCount))),
-  );
 
   const formatCompactWikiLink = (rel: string, title: string): string => {
     const base = path.basename(rel);
@@ -405,10 +400,45 @@ export async function refreshWikiIndexes(
       : `[[${rel}|${title}]]`;
   };
 
+  const capLinesToTokens = (
+    lines: string[],
+    maxTokens: number,
+    overflowNote: (omitted: number) => string,
+  ): string[] => {
+    if (countTokens(lines.join("\n"), encoding) <= maxTokens) return lines;
+    const kept: string[] = [];
+    let used = 0;
+    const reserve = 40;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      const lineToks = countTokens(`${line}\n`, encoding);
+      if (used + lineToks + reserve > maxTokens) {
+        const omitted = lines.length - i;
+        kept.push("", overflowNote(omitted));
+        break;
+      }
+      kept.push(line);
+      used += lineToks;
+    }
+    return kept;
+  };
+
+  const topLines: string[] = [
+    "# Zhi Wiki Index",
+    "",
+    `> Full active catalog (up to ${diskIndexCapTokens} tokens). Use \`zhi_read("wiki/index.md", section="<space>")\`, \`zhi_search\`, or \`grep\`/\`glob\` on \`~/.zhi/wiki\` to inspect specific spaces without loading everything.`,
+  ];
+
   for (const [space, entries] of sortedSpaces) {
     const hotEntries = entries.filter((e) => e.hot).sort(sortByHotPriority);
     const visibleHot = hotEntries.slice(0, hotLimit);
-    const hiddenCount = entries.length - visibleHot.length;
+    const visibleHotPaths = new Set(visibleHot.map((e) => e.path));
+    const coldOrMoreEntries = entries
+      .filter((e) => !visibleHotPaths.has(e.path))
+      .sort(
+        (a, b) =>
+          b.updatedAt.localeCompare(a.updatedAt) || a.path.localeCompare(b.path),
+      );
 
     if (space !== "general") {
       const subIndexPath = `wiki/spaces/${space}/_index.md`;
@@ -423,28 +453,44 @@ export async function refreshWikiIndexes(
           })()
         : generateUlid(now.getTime());
 
-      const subVisiblePaths = new Set(visibleHot.map((e) => e.path));
-      const subCoverageTags = buildSpaceCoverageTags(entries, subVisiblePaths, 12);
-      const bodyLines = [`# Space: ${space}`, ""];
+      const subCoverageTags = buildSpaceCoverageTags(entries, visibleHotPaths, 24);
+      const rawSubLines: string[] = [
+        `# Space: ${space}`,
+        "",
+        `> **stats**: ${entries.length} pages (${hotEntries.length} hot, ${entries.length - hotEntries.length} cold)`,
+      ];
       if (subCoverageTags.length > 0) {
-        bodyLines.push(
+        rawSubLines.push(
           `> **tags (含冷页覆盖)**: ${subCoverageTags.map((t) => `\`${t}\``).join(", ")}`,
-          "",
         );
       }
-      bodyLines.push(
-        ...visibleHot.map((e) => {
+
+      rawSubLines.push("", "## Hot");
+      if (visibleHot.length === 0) {
+        rawSubLines.push("- (none)");
+      } else {
+        for (const e of visibleHot) {
           const rel = e.path.replace(`wiki/spaces/${space}/`, "").replace(/\.md$/, "");
           const pinTag = e.pinned ? " [pinned]" : "";
-          return `- [${e.kind}]${pinTag} [[${rel}|${e.title}]]`;
-        }),
-      );
-      if (hiddenCount > 0) {
-        bodyLines.push(
-          "",
-          `…（另有 ${hiddenCount} 篇历史或低频页未展开，可按上方 tag 调用 \`zhi_search\` 查阅全部）`,
-        );
+          rawSubLines.push(`- [${e.kind}]${pinTag} [[${rel}|${e.title}]]`);
+        }
       }
+
+      if (coldOrMoreEntries.length > 0) {
+        rawSubLines.push("", "## Cold / More");
+        for (const e of coldOrMoreEntries) {
+          const rel = e.path.replace(`wiki/spaces/${space}/`, "").replace(/\.md$/, "");
+          const pinTag = e.pinned ? " [pinned]" : "";
+          rawSubLines.push(`- [${e.kind}]${pinTag} [[${rel}|${e.title}]]`);
+        }
+      }
+
+      const finalSubLines = capLinesToTokens(
+        rawSubLines,
+        diskIndexCapTokens,
+        (omitted) =>
+          `…（另有 ${omitted} 行超出 ${diskIndexCapTokens} tokens 目录上限，请用 \`zhi_search(scope="space:${space}")\` 或 \`grep\` 查阅）`,
+      );
 
       await writeDocumentAsAi(
         store.storage,
@@ -466,49 +512,54 @@ export async function refreshWikiIndexes(
             updated_at: nowIso,
             last_ai_hash: null,
           },
-          body: bodyLines.join("\n"),
+          body: finalSubLines.join("\n"),
         },
         now,
       );
       if (index) await index.upsertFile(store, subIndexPath);
 
-      // Top-level wiki/index.md: show space summary + cold-first tags + Top-N hot entries
-      const topPreview = hotEntries.slice(0, topHotPerSpace);
-      const topVisiblePaths = new Set(topPreview.map((e) => e.path));
-      const topCoverageTags = buildSpaceCoverageTags(
-        entries,
-        topVisiblePaths,
-        topTagsPerSpace,
-      );
+      // Top-level wiki/index.md: structured by `## Space: <slug>` so `zhi_read("wiki/index.md", section="<space>")`
+      // jumps directly to one space and grep/glob sees every active hot + cold page (up to 10k tokens).
+      const topTags = buildSpaceCoverageTags(entries, visibleHotPaths, 24);
       topLines.push(
-        `- [[spaces/${space}/_index|${space}]] (${entries.length} pages, ${hotEntries.length} hot)`,
+        "",
+        `## Space: ${space} (${entries.length} pages, ${hotEntries.length} hot)`,
       );
-      if (topCoverageTags.length > 0) {
-        topLines.push(
-          `  - **tags**: ${topCoverageTags.map((t) => `\`${t}\``).join(", ")}`,
-        );
+      if (topTags.length > 0) {
+        topLines.push(`- **tags**: ${topTags.map((t) => `\`${t}\``).join(", ")}`);
       }
-      for (const e of topPreview) {
-        const rel = e.path.replace(/^wiki\//, "").replace(/\.md$/, "");
-        const pinTag = e.pinned ? " [pinned]" : "";
-        topLines.push(`  - [${e.kind}]${pinTag} ${formatCompactWikiLink(rel, e.title)}`);
+      if (visibleHot.length > 0) {
+        topLines.push("### Hot");
+        for (const e of visibleHot) {
+          const rel = e.path.replace(/^wiki\//, "").replace(/\.md$/, "");
+          const pinTag = e.pinned ? " [pinned]" : "";
+          topLines.push(`- [${e.kind}]${pinTag} ${formatCompactWikiLink(rel, e.title)}`);
+        }
       }
-      const topHidden = entries.length - topPreview.length;
-      if (topHidden > 0) {
-        topLines.push(`  - …+${topHidden} more (see \`spaces/${space}/_index.md\`)`);
+      if (coldOrMoreEntries.length > 0) {
+        topLines.push("### Cold / More");
+        for (const e of coldOrMoreEntries) {
+          const rel = e.path.replace(/^wiki\//, "").replace(/\.md$/, "");
+          const pinTag = e.pinned ? " [pinned]" : "";
+          topLines.push(`- [${e.kind}]${pinTag} ${formatCompactWikiLink(rel, e.title)}`);
+        }
       }
     }
   }
 
   topLines.push("", "## General");
-  const generalEntries = (spaces.get("general") ?? [])
-    .filter((e) => e.hot)
-    .sort(sortByHotPriority)
-    .slice(0, hotLimit);
+  const generalEntries = (spaces.get("general") ?? []).sort(sortByHotPriority);
   for (const e of generalEntries) {
     const rel = e.path.replace("wiki/", "").replace(/\.md$/, "");
-    topLines.push(`- [${e.kind}] [[${rel}|${e.title}]]`);
+    topLines.push(`- [${e.kind}] ${formatCompactWikiLink(rel, e.title)}`);
   }
+
+  const finalTopLines = capLinesToTokens(
+    topLines,
+    diskIndexCapTokens,
+    (omitted) =>
+      `…（另有 ${omitted} 行超出 ${diskIndexCapTokens} tokens 总目录上限，请用 \`zhi_search\` 或 \`grep\` 查阅 \`~/.zhi/wiki/spaces/\`）`,
+  );
 
   const existingTop = await store.storage.read("wiki/index.md");
   const topId = existingTop
@@ -541,7 +592,7 @@ export async function refreshWikiIndexes(
         updated_at: nowIso,
         last_ai_hash: null,
       },
-      body: topLines.join("\n"),
+      body: finalTopLines.join("\n"),
     },
     now,
   );
