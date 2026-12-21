@@ -42,7 +42,7 @@
 
 | 档位 | 提供内容 | 时机 | 预算与体验边界 |
 | :--- | :--- | :--- | :--- |
-| **A. 启动强制注入**（底盘） | ① `profile/profile.md` + `profile/preferences.md`（独立配额 `≤ 800t`）<br>② `working/active.md`（进行中活跃事项，独立配额 `≤ 350t`，超限折叠并明示总数，**不因年龄或数量硬退**）<br>③ 今天 + 昨天 `working/daily/`（独立配额 `≤ 350t`，**尾部最新优先**）<br>④ 当前空间 `wiki/spaces/<slug>/_index.md` 热集纯标题目录（最多 Top-15，独立配额 `≤ 500t`，**无专属空间索引时通用回退 `wiki/index.md`，永不被前层饿死**）<br>⑤ 待沉淀积压提醒（独立配额 `≤ 120t`） | 新会话启动 / Compaction 后自动注入系统上下文 | 按真实 BPE token（默认 `o200k_base`）硬上限 `≤ 2200 tokens`；各分区独立配额、互不挤占，任何截断均输出显式截断提示与展开指令 |
+| **A. 启动强制注入**（底盘） | ① `profile/profile.md` + `profile/preferences.md`（独立配额 `≤ 800t`）<br>② `working/active.md`（进行中活跃事项，独立配额 `≤ 350t`，超限折叠并明示总数，**不因年龄或数量硬退**）<br>③ 今天 + 昨天 `working/daily/`（独立配额 `≤ 350t`，**尾部最新优先**）<br>④ 当前空间 `wiki/spaces/<slug>/_index.md` 热集目录 + **冷页优先覆盖 `tags`**（最多 Top-15，独立配额 `≤ 500t`；无专属空间索引时通用回退 `wiki/index.md`，含各空间冷页覆盖 `tags` + Top-N 热页，防冷文档饿死）<br>⑤ 待沉淀积压提醒（独立配额 `≤ 120t`） | 新会话启动 / Compaction 后自动注入系统上下文 | 按真实 BPE token（默认 `o200k_base`）硬上限 `≤ 2200 tokens`；各分区独立配额、互不挤占，任何截断均输出显式截断提示与展开指令 |
 | **B. 首轮静默预召回**（兜底） | 在**热集**（含 `pinned`、90 天内活跃/召回、以及 `task_state: ongoing` 进行中任务）内做一次混合检索，仅取超过高置信阈值的 Top-3 摘要卡片 | 首轮静默注入，**不消耗 Agent 工具调用** | 按真实 BPE token 硬上限 `≤ 600 tokens`；SQL 层预过滤归档与 `raw`，低置信不注入、超限显式提示 |
 | **C. 任务中按需调工具** | **全量活跃知识库**检索（紧凑卡片默认 `top_k=6`，引用数组截断附总数）+ **渐进式 `zhi_read`**（默认 `≤ 2500t` 软上限 + 全文标题大纲 `outline`，支持按 `section` 或 `offset_chars` 分页续读） | 仅在命中下方明确触发点时由 Agent 调用 | 归档历史与 `raw` 默认不进向量扫描集，仅在显式 `include_history: true` / `include_raw: true` 时作为最后兜底召回 |
 

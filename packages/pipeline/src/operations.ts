@@ -258,8 +258,77 @@ export async function refreshWikiIndexes(
     hot: boolean;
     recallCount: number;
     updatedAt: string;
+    entities: string[];
   }
   const spaces = new Map<string, IndexEntry[]>();
+
+  const deriveEntryTags = (entry: IndexEntry): string[] => {
+    const cleanEntities = entry.entities
+      .map((e) => e.trim())
+      .filter((e) => e.length >= 2 && e.length <= 36);
+    if (cleanEntities.length > 0) {
+      return cleanEntities.slice(0, 4);
+    }
+    const slug = path.basename(entry.path, ".md").trim();
+    return slug ? [slug] : [];
+  };
+
+  /**
+   * Build a cold-first topic tag list so hidden/non-hot pages remain discoverable
+   * in A-tier navigation maps and never starve under hot-only ranking.
+   */
+  const buildSpaceCoverageTags = (
+    allEntries: IndexEntry[],
+    visiblePaths: Set<string>,
+    maxTags: number,
+  ): string[] => {
+    const seen = new Set<string>();
+    const tags: string[] = [];
+    const pushTag = (raw: string): boolean => {
+      const key = raw.toLowerCase();
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      tags.push(raw);
+      return tags.length >= maxTags;
+    };
+
+    // 1. Prioritize 1 representative tag per hidden/cold entry (anti-starvation),
+    //    skipping tags already obvious from visible hot page titles in the same block.
+    const visibleTitleLower = allEntries
+      .filter((e) => visiblePaths.has(e.path))
+      .map((e) => `${e.title} ${path.basename(e.path, ".md")}`.toLowerCase());
+    const alreadyVisible = (raw: string): boolean => {
+      const k = raw.toLowerCase();
+      return visibleTitleLower.some((t) => t.includes(k));
+    };
+
+    const hiddenEntries = allEntries
+      .filter((e) => !visiblePaths.has(e.path))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.path.localeCompare(b.path));
+    for (const e of hiddenEntries) {
+      const derived = deriveEntryTags(e);
+      if (derived[0] && !alreadyVisible(derived[0]) && pushTag(derived[0])) return tags;
+    }
+
+    // 2. Supplement with cross-cutting non-redundant entities across the full space
+    const entityCounts = new Map<string, { label: string; count: number }>();
+    for (const e of allEntries) {
+      for (const raw of deriveEntryTags(e)) {
+        if (alreadyVisible(raw)) continue;
+        const key = raw.toLowerCase();
+        const prev = entityCounts.get(key);
+        if (prev) prev.count++;
+        else entityCounts.set(key, { label: raw, count: 1 });
+      }
+    }
+    const ranked = Array.from(entityCounts.values()).sort(
+      (a, b) => b.count - a.count || a.label.localeCompare(b.label),
+    );
+    for (const item of ranked) {
+      if (pushTag(item.label)) return tags;
+    }
+    return tags;
+  };
 
   for (const file of wikiFiles) {
     if (
@@ -302,6 +371,7 @@ export async function refreshWikiIndexes(
         hot,
         recallCount: tel?.recallCount ?? 0,
         updatedAt: doc.frontmatter.updated_at,
+        entities: doc.frontmatter.entities,
       });
     } catch {
       // Skip invalid files
@@ -317,8 +387,25 @@ export async function refreshWikiIndexes(
 
   const nowIso = now.toISOString();
   const topLines: string[] = ["# Zhi Wiki Index", "", "## Spaces"];
+  const sortedSpaces = Array.from(spaces.entries()).sort();
+  const nonGeneralCount = sortedSpaces.filter(([sp]) => sp !== "general").length;
+  const topHotPerSpace = Math.max(
+    2,
+    Math.min(3, Math.floor(hotLimit / Math.max(1, nonGeneralCount))),
+  );
+  const topTagsPerSpace = Math.max(
+    4,
+    Math.min(8, Math.floor(16 / Math.max(1, nonGeneralCount))),
+  );
 
-  for (const [space, entries] of Array.from(spaces.entries()).sort()) {
+  const formatCompactWikiLink = (rel: string, title: string): string => {
+    const base = path.basename(rel);
+    return base.toLowerCase() === title.trim().toLowerCase()
+      ? `[[${rel}]]`
+      : `[[${rel}|${title}]]`;
+  };
+
+  for (const [space, entries] of sortedSpaces) {
     const hotEntries = entries.filter((e) => e.hot).sort(sortByHotPriority);
     const visibleHot = hotEntries.slice(0, hotLimit);
     const hiddenCount = entries.length - visibleHot.length;
@@ -336,19 +423,26 @@ export async function refreshWikiIndexes(
           })()
         : generateUlid(now.getTime());
 
-      const bodyLines = [
-        `# Space: ${space}`,
-        "",
+      const subVisiblePaths = new Set(visibleHot.map((e) => e.path));
+      const subCoverageTags = buildSpaceCoverageTags(entries, subVisiblePaths, 12);
+      const bodyLines = [`# Space: ${space}`, ""];
+      if (subCoverageTags.length > 0) {
+        bodyLines.push(
+          `> **tags (含冷页覆盖)**: ${subCoverageTags.map((t) => `\`${t}\``).join(", ")}`,
+          "",
+        );
+      }
+      bodyLines.push(
         ...visibleHot.map((e) => {
           const rel = e.path.replace(`wiki/spaces/${space}/`, "").replace(/\.md$/, "");
           const pinTag = e.pinned ? " [pinned]" : "";
           return `- [${e.kind}]${pinTag} [[${rel}|${e.title}]]`;
         }),
-      ];
+      );
       if (hiddenCount > 0) {
         bodyLines.push(
           "",
-          `…（另有 ${hiddenCount} 篇历史或低频页未展开，可用 \`zhi_search\` 查阅全部）`,
+          `…（另有 ${hiddenCount} 篇历史或低频页未展开，可按上方 tag 调用 \`zhi_search\` 查阅全部）`,
         );
       }
 
@@ -377,9 +471,32 @@ export async function refreshWikiIndexes(
         now,
       );
       if (index) await index.upsertFile(store, subIndexPath);
+
+      // Top-level wiki/index.md: show space summary + cold-first tags + Top-N hot entries
+      const topPreview = hotEntries.slice(0, topHotPerSpace);
+      const topVisiblePaths = new Set(topPreview.map((e) => e.path));
+      const topCoverageTags = buildSpaceCoverageTags(
+        entries,
+        topVisiblePaths,
+        topTagsPerSpace,
+      );
       topLines.push(
         `- [[spaces/${space}/_index|${space}]] (${entries.length} pages, ${hotEntries.length} hot)`,
       );
+      if (topCoverageTags.length > 0) {
+        topLines.push(
+          `  - **tags**: ${topCoverageTags.map((t) => `\`${t}\``).join(", ")}`,
+        );
+      }
+      for (const e of topPreview) {
+        const rel = e.path.replace(/^wiki\//, "").replace(/\.md$/, "");
+        const pinTag = e.pinned ? " [pinned]" : "";
+        topLines.push(`  - [${e.kind}]${pinTag} ${formatCompactWikiLink(rel, e.title)}`);
+      }
+      const topHidden = entries.length - topPreview.length;
+      if (topHidden > 0) {
+        topLines.push(`  - …+${topHidden} more (see \`spaces/${space}/_index.md\`)`);
+      }
     }
   }
 

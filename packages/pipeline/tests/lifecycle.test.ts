@@ -467,4 +467,71 @@ describe("L3-004: Hot/Cold Lifecycle, Update-in-Place, Orphan Retirement & Dashb
       index.close();
     }
   });
+
+  test("wiki/index.md and space _index.md surface cold-page coverage tags and top hot pages to prevent cold-doc starvation", async () => {
+    const { store, index } = await makeFixture();
+    const now = new Date("2026-12-20T00:00:00Z");
+    const oldDate = new Date("2026-06-01T00:00:00Z"); // >90d cold
+
+    try {
+      await rememberItem(
+        store,
+        index,
+        {
+          title: "Hot Context Engineering Guide",
+          content: "Active hot page about context budgets.",
+          scope: "space:ai-engineering",
+          kind: "concept",
+          entities: ["context-engineering"],
+        },
+        { now },
+      );
+
+      // Cold doc (>90d) with distinct entities -> must NOT be starved out of navigation tags!
+      await rememberItem(
+        store,
+        index,
+        {
+          title: "Wasm QuickJS Sandbox",
+          content: "Cold architecture note on in-process WASM sandboxing.",
+          scope: "space:ai-engineering",
+          kind: "concept",
+          entities: ["wasm-quickjs-sandbox"],
+        },
+        { now: oldDate },
+      );
+
+      // Cold doc with empty entities -> slug fallback tag must appear!
+      await rememberItem(
+        store,
+        index,
+        {
+          title: "Prompt Caching Deep Dive",
+          content: "Cold architecture note on KV prefix caching.",
+          scope: "space:ai-engineering",
+          kind: "concept",
+          entities: [],
+        },
+        { now: oldDate },
+      );
+
+      await refreshWikiIndexes(store, index, now);
+
+      const topIndex = (await store.storage.read("wiki/index.md"))!.content;
+      const spaceIndex = (await store.storage.read("wiki/spaces/ai-engineering/_index.md"))!.content;
+
+      // Top-level wiki/index.md includes hot page link AND cold-page coverage tags
+      expect(topIndex).toContain("Hot Context Engineering Guide");
+      expect(topIndex).toContain("**tags**:");
+      expect(topIndex).toContain("`wasm-quickjs-sandbox`");
+      expect(topIndex).toContain("`prompt-caching-deep-dive`");
+
+      // Per-space _index.md also surfaces cold-page coverage tags above hot links
+      expect(spaceIndex).toContain("**tags (含冷页覆盖)**:");
+      expect(spaceIndex).toContain("`wasm-quickjs-sandbox`");
+      expect(spaceIndex).toContain("`prompt-caching-deep-dive`");
+    } finally {
+      index.close();
+    }
+  });
 });
