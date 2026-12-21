@@ -779,9 +779,8 @@ describe("Progressive Loading & Capacity Growth Baseline (Isolated Clone)", () =
         // Also check full raw size of each A-tier source file BEFORE truncation
         const rawSources: Record<string, string> = {};
         for (const p of [
+          "profile/profile.md",
           "profile/preferences.md",
-          "profile/principles.md",
-          "profile/interests.md",
           "working/active.md",
           `working/daily/${fixedNow.toISOString().slice(0, 10)}.md`,
           "wiki/spaces/ai-engineering/_index.md",

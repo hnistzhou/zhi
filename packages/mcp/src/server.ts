@@ -2,6 +2,7 @@ import {
   DOCUMENT_KINDS,
   type DocumentKind,
   type ScopeRef,
+  WRITABLE_DOCUMENT_KINDS,
   ZhiStore,
   isDocumentKind,
   isValidScope,
@@ -49,7 +50,7 @@ export interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
-const WRITABLE_KINDS = DOCUMENT_KINDS.filter((k) => k !== "raw" && k !== "index");
+const WRITABLE_KINDS = [...WRITABLE_DOCUMENT_KINDS];
 
 export const MCP_TOOLS: McpToolDefinition[] = [
   {
@@ -385,6 +386,7 @@ export async function callMcpTool(
           return textResult(`Invalid writable kind: ${kindRaw}`, true);
         }
         const scope =
+          kindRaw === "profile" ||
           kindRaw === "preference" ||
           kindRaw === "interest" ||
           kindRaw === "principle"

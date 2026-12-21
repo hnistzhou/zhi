@@ -134,12 +134,12 @@ function targetPathForDoc(
   const spaceSlug = spaceSlugFromScope(scope);
 
   switch (kind) {
-    case "preference":
-      return { logicalPath: "profile/preferences.md", uri: "zhi://personal/preferences" };
+    case "profile":
     case "interest":
-      return { logicalPath: "profile/interests.md", uri: "zhi://personal/interests" };
+      return { logicalPath: "profile/profile.md", uri: "zhi://personal/profile" };
+    case "preference":
     case "principle":
-      return { logicalPath: "profile/principles.md", uri: "zhi://personal/principles" };
+      return { logicalPath: "profile/preferences.md", uri: "zhi://personal/preferences" };
     case "active":
       return { logicalPath: "working/active.md", uri: "zhi://personal/active" };
     case "daily": {
@@ -492,6 +492,7 @@ export async function rememberItem(
 
   // Append into shared single-file layers (profile/*, working/active.md, working/daily/*)
   const isAppendableFile =
+    params.kind === "profile" ||
     params.kind === "preference" ||
     params.kind === "interest" ||
     params.kind === "principle" ||
@@ -1135,7 +1136,8 @@ Rules:
 2. Every extracted item MUST include at least one valid "raw:<id>" from the provided input in "sources". Never invent sources.
 3. Choose the right kind:
    - "concept" / "decision" / "playbook": durable curated wiki knowledge (concepts explain what; decisions explain why; playbooks explain how-to / pitfalls)
-   - "preference" / "interest" / "principle": durable cross-project personal habits or principles (scope: "personal")
+   - "preference": durable cross-project personal collaboration habits, response style rules, or working principles (scope: "personal")
+   - "profile": durable user identity, primary tech stack, or long-term interest area (scope: "personal"; only when clearly stated)
    - "active": ONLY genuinely unfinished multi-session workstreams, pending verifications, or active blockers that must carry over across sessions (set ttl_days: null unless the user specified a deadline; do NOT use for finished tasks or casual one-off ideas)
    - "task": completed key task retrospective, findings, or conclusions
 4. Prefer updating an existing active wiki page instead of creating duplicate fragments: if an item expands an existing page listed in the active wiki catalog, set "update_target_id" to that page's ID; otherwise set "update_target_id": null.
@@ -1151,7 +1153,8 @@ Rules:
 2. Reject generic world knowledge, temporary noise, unconfirmed guesses, or unexecuted proposals.
 3. Every extracted item MUST include at least one valid "raw:<id>" from the provided input in "sources". Never invent sources.
 4. Choose ONLY from these allowed kinds:
-   - "preference" / "interest" / "principle": durable cross-project personal habits or preferences (scope: "personal")
+   - "preference": durable cross-project personal collaboration habits, response style rules, or working principles (scope: "personal")
+   - "profile": durable user identity, primary tech stack, or long-term interest area (scope: "personal"; only when clearly stated)
    - "active": ONLY genuinely unfinished multi-session workstreams, pending verifications, or active blockers that must carry over across sessions (set ttl_days: null unless the user specified a deadline; do NOT use for finished tasks or unconfirmed one-off ideas)
    - "task": completed key task retrospective, technical findings, or conclusions stored in working/tasks/ for B-tier pre-recall and C-tier search
 
@@ -1814,9 +1817,10 @@ async function applyExtractedPayload(
       continue;
     }
 
-    // Two-stage silent auto-promotion for implicit preferences / interests / principles
+    // Two-stage silent auto-promotion for implicit preferences / profile background
     if (
       item.kind === "preference" ||
+      item.kind === "profile" ||
       item.kind === "interest" ||
       item.kind === "principle"
     ) {

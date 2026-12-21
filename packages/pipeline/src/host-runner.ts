@@ -204,7 +204,7 @@ export const CONSOLIDATION_SESSION_JSON_SCHEMA: Record<string, unknown> = {
           scope: { type: "string" },
           kind: {
             type: "string",
-            enum: ["preference", "interest", "principle", "active", "task"],
+            enum: ["preference", "profile", "active", "task"],
           },
           entities: { type: "array", items: { type: "string" } },
           supersedes: { type: "array", items: { type: "string" } },
@@ -250,8 +250,7 @@ export const CONSOLIDATION_JSON_SCHEMA: Record<string, unknown> = {
             type: "string",
             enum: [
               "preference",
-              "interest",
-              "principle",
+              "profile",
               "active",
               "daily",
               "task",

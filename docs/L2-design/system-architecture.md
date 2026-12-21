@@ -40,14 +40,13 @@
 │       └── <ulid>.orig.<ext>   # 可选：原始二进制附件（PDF/DOCX等）
 │
 ├── profile/                    # ② 长期画像（慢变、极短、常驻直读）
-│   ├── preferences.md          # 用户偏好
-│   ├── interests.md            # 长期兴趣
-│   └── principles.md           # 通用个人原则
+│   ├── profile.md              # 用户基本信息、常用技术栈与长期兴趣
+│   └── preferences.md          # 协作偏好、输出风格与工作原则
 │
 ├── working/                    # ③ 近期态势与情景记忆（快变 + 按时间）
-│   ├── active.md               # 近期关注与进行中事项（带 ttl_days 滚动更新）
-│   ├── daily/YYYY-MM-DD.md     # 按天流水摘要
-│   └── tasks/<space>-<slug>.md # 关键历史任务复盘归档
+│   ├── active.md               # 近期关注与进行中事项（尾部追加/续期，超 30 天无活动软归档）
+│   ├── daily/YYYY-MM-DD.md     # 按天流水摘要（超 30 天软归档）
+│   └── tasks/<space>-<slug>.md # 关键历史任务复盘归档（已完结超 90 天软归档）
 │
 ├── wiki/                       # ④ 萃取知识库（LLM-Wiki，互链 .md）
 │   ├── index.md                # 极简顶层总览
@@ -81,10 +80,11 @@
 id: 01JXYZ...                   # 全局唯一 ULID
 uri: zhi://space/zhi/decisions/sqlite-index
 scope: space:zhi                # personal | space:<slug>[/<subpath>] | session:<id>
-kind: decision                  # preference | interest | principle | active | daily | task | concept | decision | playbook | index
+kind: decision                  # profile | preference | active | daily | task | concept | decision | playbook | index
 status: active                  # candidate | active | superseded | retired
 pinned: false                   # true 时免于自动衰减归档
-ttl_days: null                  # 强时效条目有效期（active 默认 14 天）
+ttl_days: null                  # 可选强时效有效期（active 默认 null，由 active_stale_archive_days 按无活动天数软归档）
+task_state: completed           # 可选：ongoing | completed（ongoing 进行中事项永不硬退）
 supersedes: []                  # 本页替代的旧条目 ID 列表
 superseded_by: null             # 被替代后的新条目 ID
 sources:                        # 原文出处（强制指向 raw:<ulid>）
@@ -132,9 +132,9 @@ export interface StorageBackend {
 2. **轻捕获链（Hook Capture，宪法第 8 条）**：宿主生命周期 Hook 检查 `ZHI_CAPTURE_DISABLED`、`state.paused` 与沉淀元回合过滤后，极速追加进 `staging/inbox/`，任何异常以退出码 `0` 静默放行（Fail-Open）。
 3. **慢整理与巩固链（Consolidate）**：按来源 `harness` 分桶隔离执行（详见 [知识闭环与调度架构](knowledge-loop-and-scheduling.md)），经程序 `raw:` 溯源门禁、双阶偏好晋升、`supersedes` 演进、TTL 衰减、`wiki/index.md` 与 `wiki/log.md` 维护、以及增量向量/图索引更新。
 4. **分层召回与渐进读取链（Recall & Read）**：
-   - **A 档**：预算化启动上下文（`assembleStartupContext`），目录仅展示单空间热集 Top-20（`pinned` / 近 90 天活跃或被召回）；
-   - **B 档**：首轮高置信静默预召回（`assembleFirstTurnPreRecall`），严格限定热集；
-   - **C 档**：全量活跃库三路并行混合检索（SQLite FTS5 中文 BM25 + 余弦向量 RAG + 1-hop 实体/双链图扩展）经 RRF + 状态/热冷/空间权重融合排序，默认过滤 `superseded` / `retired`（含 365 天孤立冷页软退休），返回紧凑卡片并记录召回热度（`recall_count` / `last_recalled_at`）与 `staging/audit/`，按需 `zhi_read` 展开全文。
+   - **A 档**：真实 BPE token（`gpt-tokenizer`，默认 `o200k_base`）分桶硬配额启动上下文（`assembleStartupContext`，总硬顶 `2200t`），目录展示单空间热集 Top-15（无专属空间索引时通用回退 `wiki/index.md`），任意分桶超限均明示截断与展开指令；
+   - **B 档**：首轮高置信静默预召回（`assembleFirstTurnPreRecall`，真实 token `≤ 600t`），严格限定热集（含 `task_state: ongoing` 进行中任务），DSH via `system-prompt/assemble`、Codex/兼容宿主 via `UserPromptSubmit` 同会话去重触发；
+   - **C 档**：全量活跃库三路并行混合检索（SQLite FTS5 中文 BM25 + SQL 下推过滤的余弦向量 RAG + 1-hop 实体/双链图扩展），默认不扫描 `superseded` / `retired` / `raw` 向量，返回紧凑卡片（`top_k=6`，引用数组截断附总数）；`zhi_read` 渐进分页（默认 `≤ 2500t` + 全文标题 `outline`，支持按 `section` 或 `offset_chars` 局部读）。
 
 ---
 
@@ -151,9 +151,9 @@ zhi/
 │   ├── cli/                # `zhi` 命令行、Hook 入口与宿主内 --prepare/--apply 桥接
 │   └── mcp/                # 标准 stdio JSON-RPC 2.0 MCP Server（6 核心工具）
 ├── adapters/
-│   ├── antigravity/        # Antigravity 原生插件（plugin.json, hooks.json, mcp_config.json, 7 skills）
-│   ├── codex/              # Codex 原生插件（.codex-plugin/, hooks/, .mcp.json, 7 skills）
-│   └── dsh/                # DeepSeek Harness 原生 Cordis ESM 插件（薄壳转发 zhi CLI）
+│   ├── antigravity/        # Antigravity 原生插件（plugin.json, hooks.json, mcp_config.json, 4 skills）
+│   ├── codex/              # Codex 原生插件（.codex-plugin/, hooks/, .mcp.json, 4 skills）
+│   └── dsh/                # DeepSeek Harness 原生 Cordis ESM 插件（薄壳转发 zhi CLI, 4 skills）
 ├── .agents/plugins/        # Codex 本地 marketplace 清单（marketplace.json）
 ├── tests/conformance/      # 跨宿主一致性与核心纯净度门禁测试
 └── docs/
@@ -168,16 +168,16 @@ zhi/
 | 工具 | 职责 | 说明 |
 | :--- | :--- | :--- |
 | `zhi_search` | 多路混合检索 | 支持 `query`、`scope`、`kind`、`top_k`、`include_history`、`include_raw`；返回紧凑卡片并记审计 |
-| `zhi_read` | 按 ID/URI/路径展开详情 | 读取完整 `.md` 页面、Wiki 目录、出/入双链与 `raw:` 原文证据 |
-| `zhi_remember` | 显式沉淀记忆/知识 | 用于明确“记住”或重要讨论拍板；支持 `supersedes`、`pinned`、`ttl_days` |
-| `zhi_ingest` | 导入原始资料 | 接收文本、本地文件路径或 URL，走统一导入链落 `raw/` |
-| `zhi_forget` | 精准淘汰/删除 | 默认标为 `retired`（可选 `--hard` 物理删除） |
-| `zhi_status` | 可观测、控制与宿主内沉淀 | 支持 `status` / `doctor` / `audit` / `pause` / `resume` / `consolidate_prepare` / `consolidate_apply` |
+| `zhi_read` | 渐进式展开详情 | 支持 `section` / `offset_chars` / `max_tokens`（默认 `2500t` + 全文 `outline`），读取页面正文、出/入双链与 `raw:` 原文证据 |
+| `zhi_remember` | 显式沉淀记忆/知识 | 用于明确“记住”、画像更新或经用户确认后的任务升格；支持 `supersedes`、`pinned`、`ttl_days`、`task_state` |
+| `zhi_ingest` | 导入原始资料 | 接收文本、本地文件路径或 URL，保留 Markdown 结构并提取内嵌图片至 `<id>.assets/` 落 `raw/` |
+| `zhi_forget` | 精准淘汰/删除 | 默认软归档标为 `retired`（可经 `restore` 恢复；可选 `--hard` 物理删除） |
+| `zhi_status` | 可观测、控制、恢复与压缩 | 支持 `status` / `doctor` / `audit` / `dashboard` / `pause` / `resume` / `restore` / `compact` / `consolidate_prepare` / `consolidate_apply` |
 
 ### 4.3 核心 CLI 命令
 
 - **初始化与配置**：`zhi init` / `zhi setup` / `zhi doctor` / `zhi status` / `zhi space [dir]`
-- **检索与读写**：`zhi search <q>` / `zhi read <id>` / `zhi remember` / `zhi ingest` / `zhi forget`
+- **检索与读写**：`zhi search <q>` / `zhi read <id> [--section ...] [--offset-chars N] [--full]` / `zhi remember` / `zhi ingest` / `zhi forget` / `zhi restore <id>` / `zhi compact <id>`
 - **上下文与闭环**：`zhi context [dir] [--harness <name>]` / `zhi prerecall <q>` / `zhi consolidate [--daily|--weekly|--harness|--prepare|--apply]` / `zhi schedule <install|status|uninstall>`
 - **运维与审计**：`zhi reindex` / `zhi lint` / `zhi audit` / `zhi pause` / `zhi resume`
 - **宿主内部入口**：`zhi hook <event> --harness <name>` / `zhi mcp`
@@ -190,6 +190,6 @@ zhi/
 
 | 宿主 | 集成形态 | 生命周期对接 | 工作目录与工具接入 |
 | :--- | :--- | :--- | :--- |
-| **Antigravity** | 原生插件（`antigravity plugin install adapters/antigravity`） | `PreInvocation`（A 档注入 + 待沉淀提醒）、`Stop`（轻缓冲） | stdio MCP（`zhi-mcp --harness antigravity`）+ 统一 4 skills（`remember` / `ingest` / `search` / `review`） |
-| **Codex** | 原生插件（`codex plugin marketplace add .` + `codex plugin add zhi@zhi`） | `SessionStart`（A 档注入）、`UserPromptSubmit` / `PostToolUse` / `PreCompact` / `Stop` / `SessionEnd`（轻缓冲） | stdio MCP（`./hooks/run-mcp.sh`）+ 7 skills |
-| **DeepSeek Harness (`dsh`)** | 原生 Cordis ESM 插件（`dsh plugin --profile desktop/web add adapters/dsh`） | `system-prompt/assemble`（A 档注入 + B 档首轮预召回）、`session/event`（`turn/end` 轻缓冲，跳过沉淀元回合） | 透传 `session.header.cwd` 精确解析 `space:<slug>`；经 `@deepseek-ai/dsh-tools` 注册同款 6 工具（`Standard` 模式下完整生效；DSH `chat` 预设内核会屏蔽所有插件上下文与工具） |
+| **Antigravity** | 原生插件（`antigravity plugin install adapters/antigravity`） | `PreInvocation`（A 档注入 + 首轮 B 档预召回 + 待沉淀提醒）、`Stop`（轻缓冲） | stdio MCP（`zhi-mcp --harness antigravity`）+ 统一 4 skills（`remember` / `ingest` / `search` / `review`） |
+| **Codex** | 原生插件（`codex plugin marketplace add .` + `codex plugin add zhi@zhi`） | `SessionStart`（A 档注入）、`UserPromptSubmit`（首轮 B 档预召回 + 轻缓冲）、`PreCompact` / `Stop` / `SessionEnd`（轻缓冲） | stdio MCP（`./hooks/run-mcp.sh`）+ 统一 4 skills（`$zhi:remember` / `ingest` / `search` / `review`） |
+| **DeepSeek Harness (`dsh`)** | 原生 Cordis ESM 插件（`dsh plugin --profile desktop/web add adapters/dsh`） | `system-prompt/assemble`（A 档注入 + B 档首轮预召回）、`session/event`（`turn/end` 轻缓冲，跳过沉淀元回合） | 透传 `session.header.cwd` 精确解析 `space:<slug>`；经 `@deepseek-ai/dsh-tools` 注册同款 6 工具 + 统一 4 skills（`/zhi-remember` / `ingest` / `search` / `review`） |

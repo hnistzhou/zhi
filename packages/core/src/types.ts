@@ -1,4 +1,5 @@
 export const DOCUMENT_KINDS = [
+  "profile",
   "preference",
   "interest",
   "principle",
@@ -10,6 +11,17 @@ export const DOCUMENT_KINDS = [
   "playbook",
   "index",
   "raw",
+] as const;
+
+export const WRITABLE_DOCUMENT_KINDS = [
+  "profile",
+  "preference",
+  "active",
+  "daily",
+  "task",
+  "concept",
+  "decision",
+  "playbook",
 ] as const;
 
 export type DocumentKind = (typeof DOCUMENT_KINDS)[number];

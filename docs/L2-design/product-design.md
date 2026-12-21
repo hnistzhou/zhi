@@ -27,7 +27,7 @@
 | 信息类型 | 归宿位置 | 变化频率 | 谁来写 / 怎么读 |
 | :--- | :--- | :--- | :--- |
 | **原始材料**（会话记录、剪藏、文档） | `raw/YYYY/MM/` | 只追加不变 | 自动归档（`*-session`）或主动摄入（`zhi ingest`）；作为所有派生知识的出处证据 |
-| **长期画像**（偏好、兴趣、通用原则） | `profile/*.md` | 慢变 | 显式“记住”即时写入；自动会话的隐式观察走双阶自动晋升；新会话默认直读注入（A 档） |
+| **长期画像**（用户背景/兴趣、协作偏好） | `profile/profile.md`、`profile/preferences.md` | 慢变 | `profile.md` 以人类主导/显式写入低频维护；`preferences.md` 支持显式写入与隐式双阶自动晋升；新会话默认直读注入（A 档） |
 | **近期态势与任务历史**（进行中事项、每日摘要、日常任务复盘） | `working/` | 快变、带有效期 | 自动会话巩固的唯一常规落点；`active.md` 与今/昨摘要进 A 档，`working/tasks/` 进 B 档热集预召回与 C 档检索 |
 | **长期知识库（LLM-Wiki）**（概念、架构决策、踩坑 Playbook） | `wiki/spaces/<slug>/`、`wiki/general/` | 慢变演进 | **严格策展准入**：仅由主动摄入资料（`zhi ingest`）巩固或用户显式指令（`zhi_remember` / 人工提升）写入；自动会话绝不越界写 `wiki/` |
 | **混合索引**（BM25 + 向量 + 轻量图） | `index/zhi.sqlite` | 随内容派生 | 纯派生层，随时可删并无损重建 |
@@ -42,7 +42,7 @@
 
 | 档位 | 提供内容 | 时机 | 预算与体验边界 |
 | :--- | :--- | :--- | :--- |
-| **A. 启动强制注入**（底盘） | ① `profile/preferences.md` + `principles.md`（独立配额 `≤ 800t`）<br>② `working/active.md`（进行中活跃事项，独立配额 `≤ 350t`，超限折叠并明示总数，**不因年龄或数量硬退**）<br>③ 今天 + 昨天 `working/daily/`（独立配额 `≤ 350t`，**尾部最新优先**）<br>④ 当前空间 `wiki/spaces/<slug>/_index.md` 热集纯标题目录（最多 Top-15，独立配额 `≤ 500t`，**永不被前层饿死**）<br>⑤ 待沉淀积压提醒（独立配额 `≤ 120t`） | 新会话启动 / Compaction 后自动注入系统上下文 | 按真实 BPE token（默认 `o200k_base`）硬上限 `≤ 2200 tokens`；各分区独立配额、互不挤占，任何截断均输出显式截断提示与展开指令 |
+| **A. 启动强制注入**（底盘） | ① `profile/profile.md` + `profile/preferences.md`（独立配额 `≤ 800t`）<br>② `working/active.md`（进行中活跃事项，独立配额 `≤ 350t`，超限折叠并明示总数，**不因年龄或数量硬退**）<br>③ 今天 + 昨天 `working/daily/`（独立配额 `≤ 350t`，**尾部最新优先**）<br>④ 当前空间 `wiki/spaces/<slug>/_index.md` 热集纯标题目录（最多 Top-15，独立配额 `≤ 500t`，**无专属空间索引时通用回退 `wiki/index.md`，永不被前层饿死**）<br>⑤ 待沉淀积压提醒（独立配额 `≤ 120t`） | 新会话启动 / Compaction 后自动注入系统上下文 | 按真实 BPE token（默认 `o200k_base`）硬上限 `≤ 2200 tokens`；各分区独立配额、互不挤占，任何截断均输出显式截断提示与展开指令 |
 | **B. 首轮静默预召回**（兜底） | 在**热集**（含 `pinned`、90 天内活跃/召回、以及 `task_state: ongoing` 进行中任务）内做一次混合检索，仅取超过高置信阈值的 Top-3 摘要卡片 | 首轮静默注入，**不消耗 Agent 工具调用** | 按真实 BPE token 硬上限 `≤ 600 tokens`；SQL 层预过滤归档与 `raw`，低置信不注入、超限显式提示 |
 | **C. 任务中按需调工具** | **全量活跃知识库**检索（紧凑卡片默认 `top_k=6`，引用数组截断附总数）+ **渐进式 `zhi_read`**（默认 `≤ 2500t` 软上限 + 全文标题大纲 `outline`，支持按 `section` 或 `offset_chars` 分页续读） | 仅在命中下方明确触发点时由 Agent 调用 | 归档历史与 `raw` 默认不进向量扫描集，仅在显式 `include_history: true` / `include_raw: true` 时作为最后兜底召回 |
 
@@ -71,8 +71,8 @@
 | :--- | :--- |
 | **自动会话沉淀**（`raw/`、`staging/inbox/`、`working/daily/`、`working/active.md`、`working/tasks/`、`index/`） | 静默自动写入；程序硬门禁禁止自动会话新建或修改 `wiki/` |
 | **主动摄入巩固**（`zhi ingest` 外部文章/文档 → `wiki/`） | 后台静默提炼进 `wiki/`（优先 Update-in-Place）并记入 `wiki/log.md`；新结论推翻旧结论时建立 `supersedes` |
-| **隐式偏好与兴趣**（`profile/preferences.md`、`profile/interests.md`） | 走下方**双阶自动晋升**，过滤一次性临时指令 |
-| **显式用户指令**（用户说“总结写入 wiki / 记住 / 改掉 / 忘掉”） | 经 `zhi_remember` / `zhi_forget` 即时生效并允许直接写 `wiki/`，不反问确认 |
+| **隐式偏好与画像**（`profile/preferences.md`、`profile/profile.md`） | 走下方**双阶自动晋升**，过滤一次性临时指令；`profile.md` 以人类主导为主 |
+| **显式用户指令与任务升格**（“记住 / 改掉 / 忘掉 / 将某 task 升格进 wiki”） | 简单偏好与画像经 `zhi_remember` / `zhi_forget` 即时生效；**将 `working/tasks/` 升格为 `wiki/` 页面时必须先整理完整草稿待用户确认后再写入（并将原 task 传入 `supersedes` 防重）** |
 | **人工修改过的文件**（正文哈希 ≠ `last_ai_hash`） | **绝不覆盖正文**；改写类提议静默存进 `staging/conflicts/`；共享 `profile/*.md` 上新晋升的独立偏好条目仅做尾部纯追加，不碰任何已有用户文字 |
 
 ### 4.2 隐式偏好双阶自动晋升

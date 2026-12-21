@@ -122,7 +122,7 @@ describe("ZhiIndex (Slice 2)", () => {
     const idx = ZhiIndex.openForStore(store);
     try {
       const report = await idx.reindex(store, embedder);
-      expect(report.indexedDocuments).toBeGreaterThanOrEqual(8);
+      expect(report.indexedDocuments).toBeGreaterThanOrEqual(7);
       expect(report.indexedEmbeddings).toBeGreaterThanOrEqual(8);
       expect(report.skippedFiles).toEqual([]);
 

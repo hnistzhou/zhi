@@ -741,7 +741,10 @@ export async function runCli(
         const scope: ScopeRef =
           args.scope && isValidScope(args.scope)
             ? args.scope
-            : kindRaw === "preference" || kindRaw === "interest" || kindRaw === "principle"
+            : kindRaw === "profile" ||
+                kindRaw === "preference" ||
+                kindRaw === "interest" ||
+                kindRaw === "principle"
               ? "personal"
               : resolveSpaceFromCwd(args.cwd ?? process.cwd());
         const title = args.title?.trim() || content.slice(0, 60);
@@ -1137,6 +1140,67 @@ export async function runCli(
           const scope = resolveSpaceFromCwd(effectiveCwd);
 
           const lower = eventName.toLowerCase();
+          const claimFirstTurnPreRecall = async (sessionKey: string): Promise<boolean> => {
+            const markerPath = "staging/prerecall-sessions.json";
+            const nowMs = Date.now();
+            const cutoffMs = nowMs - 24 * 60 * 60 * 1000;
+            let records: Record<string, number> = {};
+            try {
+              const snap = await store.storage.read(markerPath);
+              if (snap) {
+                const parsed = JSON.parse(snap.content) as Record<string, number>;
+                for (const [k, ts] of Object.entries(parsed)) {
+                  if (typeof ts === "number" && ts >= cutoffMs) {
+                    records[k] = ts;
+                  }
+                }
+              }
+            } catch {
+              records = {};
+            }
+            if (records[sessionKey]) return false;
+            records[sessionKey] = nowMs;
+            try {
+              await store.storage.write(markerPath, `${JSON.stringify(records)}\n`);
+            } catch {
+              // Fail-open
+            }
+            return true;
+          };
+
+          const runOptionalPreRecall = async (
+            promptText: string,
+            sessionId: string,
+          ): Promise<string> => {
+            const trimmed = promptText.trim();
+            if (!trimmed || trimmed.startsWith("/zhi") || trimmed.startsWith("$zhi:")) {
+              return "";
+            }
+            const cfg = await store.getConfig();
+            if (!cfg.loop.first_turn_prerecall) return "";
+            const claimed = await claimFirstTurnPreRecall(`${harness}:${sessionId}`);
+            if (!claimed) return "";
+            const embedder = cfg.models.embed
+              ? createEmbeddingProvider(cfg.models.embed)
+              : undefined;
+            const idx = ZhiIndex.openForStore(store);
+            try {
+              if (idx.stats().documents === 0) return "";
+              const res = await assembleFirstTurnPreRecall(
+                store,
+                idx,
+                {
+                  query: trimmed.slice(0, 400),
+                  currentSpace: scope,
+                },
+                embedder,
+              );
+              return res.text;
+            } finally {
+              idx.close();
+            }
+          };
+
           if (lower === "session-start" || lower === "preinvocation" || lower === "sessionstart") {
             if (await store.isInitialized()) {
               const state = await store.getState();
@@ -1146,18 +1210,35 @@ export async function runCli(
                   harness,
                   maxTokens: args.maxTokens,
                 });
-                if (ctx.text) {
+                const chunks: string[] = [];
+                if (ctx.text) chunks.push(ctx.text);
+
+                // If host provides the opening prompt on PreInvocation, attach B-tier pre-recall once
+                const openingPrompt =
+                  typeof payload.prompt === "string"
+                    ? payload.prompt
+                    : typeof payload.userPrompt === "string"
+                      ? payload.userPrompt
+                      : "";
+                if (openingPrompt.trim()) {
+                  const sid = extractHookText(payload).sessionId;
+                  const preText = await runOptionalPreRecall(openingPrompt, sid).catch(() => "");
+                  if (preText) chunks.push(preText);
+                }
+
+                const combined = chunks.join("\n\n").trim();
+                if (combined) {
                   if (args.json) {
                     io.stdout(
                       JSON.stringify({
                         hookSpecificOutput: {
                           hookEventName: eventName,
-                          additionalContext: ctx.text,
+                          additionalContext: combined,
                         },
                       }),
                     );
                   } else {
-                    io.stdout(ctx.text);
+                    io.stdout(combined);
                   }
                 }
               }
@@ -1176,6 +1257,35 @@ export async function runCli(
               toolName: extracted.toolName,
               text: extracted.text,
             });
+          }
+
+          // B-tier silent first-turn pre-recall on UserPromptSubmit (Codex & compatible hosts)
+          if (
+            (lower === "userpromptsubmit" || lower === "user-prompt-submit") &&
+            extracted.text &&
+            (await store.isInitialized())
+          ) {
+            const state = await store.getState();
+            if (!state.paused) {
+              const preText = await runOptionalPreRecall(
+                extracted.text,
+                extracted.sessionId,
+              ).catch(() => "");
+              if (preText) {
+                if (args.json) {
+                  io.stdout(
+                    JSON.stringify({
+                      hookSpecificOutput: {
+                        hookEventName: eventName,
+                        additionalContext: preText,
+                      },
+                    }),
+                  );
+                } else {
+                  io.stdout(preText);
+                }
+              }
+            }
           }
           return 0;
         } catch {

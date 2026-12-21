@@ -302,6 +302,21 @@ export class ZhiStore {
 
     const seedDocs: Array<{ path: string; doc: ZhiDocument }> = [
       {
+        path: "profile/profile.md",
+        doc: makeSeedDocument({
+          uri: "zhi://personal/profile",
+          scope: "personal",
+          kind: "profile",
+          pinned: true,
+          nowIso,
+          body: [
+            "# User Profile",
+            "",
+            "<!-- Basic personal background, primary tech stack, and long-term interests. -->",
+          ].join("\n"),
+        }),
+      },
+      {
         path: "profile/preferences.md",
         doc: makeSeedDocument({
           uri: "zhi://personal/preferences",
@@ -309,29 +324,7 @@ export class ZhiStore {
           kind: "preference",
           pinned: true,
           nowIso,
-          body: "# Preferences\n\n<!-- Stable personal preferences (tools, style, workflow). -->",
-        }),
-      },
-      {
-        path: "profile/interests.md",
-        doc: makeSeedDocument({
-          uri: "zhi://personal/interests",
-          scope: "personal",
-          kind: "interest",
-          pinned: true,
-          nowIso,
-          body: "# Interests\n\n<!-- Long-term interests and research themes. -->",
-        }),
-      },
-      {
-        path: "profile/principles.md",
-        doc: makeSeedDocument({
-          uri: "zhi://personal/principles",
-          scope: "personal",
-          kind: "principle",
-          pinned: true,
-          nowIso,
-          body: "# Principles\n\n<!-- Personal engineering and thinking principles. -->",
+          body: "# Preferences\n\n<!-- Stable personal collaboration preferences, style rules, and working principles. -->",
         }),
       },
       {
@@ -340,9 +333,9 @@ export class ZhiStore {
           uri: "zhi://personal/active",
           scope: "personal",
           kind: "active",
-          ttlDays: DEFAULT_CONFIG.budgets.active_default_ttl_days,
+          ttlDays: null,
           nowIso,
-          body: "# Active Focus\n\n<!-- Current priorities and ongoing topics. -->",
+          body: "# Active Focus\n\n<!-- Current priorities and ongoing multi-session workstreams. -->",
         }),
       },
       {

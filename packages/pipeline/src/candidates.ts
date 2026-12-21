@@ -1,6 +1,6 @@
 import type { ZhiStore } from "@zhi/core";
 
-export type ProfileCandidateKind = "preference" | "interest" | "principle";
+export type ProfileCandidateKind = "preference" | "profile" | "interest" | "principle";
 
 export interface ProfileCandidate {
   key: string;

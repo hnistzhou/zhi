@@ -55,7 +55,7 @@ describe("zhi CLI (Slice 1)", () => {
     expect(await runCli(["status", "--home", home, "--json"], statusCap.io)).toBe(0);
     const statusJson = JSON.parse(statusCap.out.join("\n"));
     expect(statusJson.paused).toBe(true);
-    expect(statusJson.counts.profile).toBe(3);
+    expect(statusJson.counts.profile).toBe(2);
 
     const resumeCap = captureIo();
     expect(await runCli(["resume", "--home", home, "--json"], resumeCap.io)).toBe(0);
@@ -71,5 +71,76 @@ describe("zhi CLI (Slice 1)", () => {
     const cap = captureIo();
     expect(await runCli(["nonexistent"], cap.io)).toBe(1);
     expect(cap.err.join("\n")).toContain("Unknown command");
+  });
+
+  test("UserPromptSubmit triggers B-tier prerecall once per session and context falls back to wiki/index.md universally", async () => {
+    const home = await makeTempHome();
+
+    const initCap = captureIo();
+    expect(await runCli(["init", "--home", home, "--json"], initCap.io)).toBe(0);
+
+    // Remember a concept in space:ai-engineering (creates wiki/spaces/ai-engineering/_index.md + updates wiki/index.md)
+    const remCap = captureIo();
+    expect(
+      await runCli(
+        [
+          "remember",
+          "--home",
+          home,
+          "--title",
+          "RDMA Prefill Routing",
+          "--kind",
+          "concept",
+          "--scope",
+          "space:ai-engineering",
+          "--text",
+          "Use dual-lane RDMA queues to prevent KV cache P99 spikes across prefill nodes.",
+          "--json",
+        ],
+        remCap.io,
+      ),
+    ).toBe(0);
+
+    // 1. Universal wiki/index.md fallback when opening in an unrelated workspace (no harness-specific logic)
+    const ctxCap = captureIo();
+    expect(
+      await runCli(
+        ["context", "--home", home, "--scope", "space:unrelated-workspace", "--json"],
+        ctxCap.io,
+      ),
+    ).toBe(0);
+    const ctxJson = JSON.parse(ctxCap.out.join("\n")) as {
+      includedPaths: string[];
+      text: string;
+    };
+    expect(ctxJson.includedPaths).toContain("wiki/index.md");
+    expect(ctxJson.text).toContain("ai-engineering");
+
+    // 2. UserPromptSubmit turn 1 -> injects B-tier pre-recall additionalContext
+    const payload = JSON.stringify({
+      session_id: "codex-sess-001",
+      prompt: "How do we prevent KV cache P99 spikes with RDMA prefill routing?",
+    });
+    const turn1 = captureIo();
+    expect(
+      await runCli(["hook", "UserPromptSubmit", "--home", home, "--harness", "codex", "--json"], {
+        ...turn1.io,
+        readStdin: async () => payload,
+      }),
+    ).toBe(0);
+    const turn1Out = JSON.parse(turn1.out.join("\n")) as {
+      hookSpecificOutput?: { additionalContext?: string };
+    };
+    expect(turn1Out.hookSpecificOutput?.additionalContext).toContain("RDMA Prefill Routing");
+
+    // 3. UserPromptSubmit turn 2 (same session_id) -> deduplicated, no duplicate pre-recall injection
+    const turn2 = captureIo();
+    expect(
+      await runCli(["hook", "UserPromptSubmit", "--home", home, "--harness", "codex", "--json"], {
+        ...turn2.io,
+        readStdin: async () => payload,
+      }),
+    ).toBe(0);
+    expect(turn2.out.join("\n").trim()).toBe("");
   });
 });

@@ -61,7 +61,7 @@ describe("ZhiStore", () => {
     const status = await store.getStatus();
     expect(status.initialized).toBe(true);
     expect(status.paused).toBe(true);
-    expect(status.counts.profile).toBe(3);
+    expect(status.counts.profile).toBe(2);
     expect(status.counts.wiki).toBe(1); // wiki/index.md
 
     const resumed = await store.resume();

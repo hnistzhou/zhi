@@ -321,7 +321,7 @@ export function apply(ctx, config = {}) {
         kind: {
           type: "string",
           description:
-            "One of: preference, interest, principle, active, daily, task, concept, decision, playbook",
+            "One of: profile, preference, active, daily, task, concept, decision, playbook",
           required: true,
         },
         scope: { type: "string", description: "Optional scope (personal or space:<slug>)" },

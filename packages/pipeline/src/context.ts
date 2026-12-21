@@ -386,20 +386,28 @@ export async function assembleStartupContext(
     });
   };
 
-  // 1. Profile bucket (preferences + principles share the isolated profile quota)
+  // 1. Profile bucket (profile/profile.md + profile/preferences.md share the isolated profile quota)
+  const profileBody = await readActiveDoc("profile/profile.md");
   const prefBody = await readActiveDoc("profile/preferences.md");
-  const prinBody = await readActiveDoc("profile/principles.md");
+  const profileClean = profileBody ? cleanBody(profileBody) : "";
   const prefClean = prefBody ? cleanBody(prefBody) : "";
-  const prinClean = prinBody ? cleanBody(prinBody) : "";
+  const hasProfile = hasSubstantiveContent(profileClean);
   const hasPref = hasSubstantiveContent(prefClean);
-  const hasPrin = hasSubstantiveContent(prinClean);
 
-  if (hasPref && hasPrin) {
-    const prinBudget = Math.min(
-      Math.max(60, Math.floor(quotas.profile * 0.3)),
-      countTokens(prinClean, encoding) + 20,
+  if (hasProfile && hasPref) {
+    const profileBudget = Math.min(
+      Math.max(80, Math.floor(quotas.profile * 0.35)),
+      countTokens(profileClean, encoding) + 20,
     );
-    const prefBudget = Math.max(40, quotas.profile - prinBudget);
+    const prefBudget = Math.max(40, quotas.profile - profileBudget);
+    pushBucketSection(
+      "profile",
+      "profile/profile.md",
+      "User Profile",
+      profileClean,
+      profileBudget,
+      'call zhi_read("profile/profile.md") to inspect full profile',
+    );
     pushBucketSection(
       "profile",
       "profile/preferences.md",
@@ -407,14 +415,6 @@ export async function assembleStartupContext(
       prefClean,
       prefBudget,
       'call zhi_read("profile/preferences.md") to inspect full preferences',
-    );
-    pushBucketSection(
-      "profile",
-      "profile/principles.md",
-      "Principles",
-      prinClean,
-      prinBudget,
-      'call zhi_read("profile/principles.md") to inspect full principles',
     );
   } else if (hasPref) {
     pushBucketSection(
@@ -425,14 +425,14 @@ export async function assembleStartupContext(
       quotas.profile,
       'call zhi_read("profile/preferences.md") to inspect full preferences',
     );
-  } else if (hasPrin) {
+  } else if (hasProfile) {
     pushBucketSection(
       "profile",
-      "profile/principles.md",
-      "Principles",
-      prinClean,
+      "profile/profile.md",
+      "User Profile",
+      profileClean,
       quotas.profile,
-      'call zhi_read("profile/principles.md") to inspect full principles',
+      'call zhi_read("profile/profile.md") to inspect full profile',
     );
   }
 
@@ -524,12 +524,15 @@ export async function assembleStartupContext(
     );
   }
 
-  // 4. Current space wiki index map (guaranteed its own quota — never starved by profile/active!)
+  // 4. Wiki navigation map (guaranteed its own quota — never starved by profile/active!):
+  //    Try current space's _index.md first; if absent/empty (regardless of harness or cwd),
+  //    universally fall back to top-level wiki/index.md so the agent always sees all wiki spaces.
   const slug = spaceSlug(options.currentSpace);
+  let injectedSpaceMap = false;
   if (slug) {
     const idxPath = `wiki/spaces/${slug}/_index.md`;
     const idxBody = await readActiveDoc(idxPath);
-    if (idxBody) {
+    if (idxBody && hasSubstantiveContent(cleanBody(idxBody))) {
       pushBucketSection(
         "space_index",
         idxPath,
@@ -537,6 +540,20 @@ export async function assembleStartupContext(
         idxBody,
         quotas.space_index,
         `call zhi_search(query="<topic>", scope="space:${slug}") to browse full space`,
+      );
+      injectedSpaceMap = true;
+    }
+  }
+  if (!injectedSpaceMap) {
+    const rootIdxBody = await readActiveDoc("wiki/index.md");
+    if (rootIdxBody && hasSubstantiveContent(cleanBody(rootIdxBody))) {
+      pushBucketSection(
+        "space_index",
+        "wiki/index.md",
+        "Wiki Map (all spaces)",
+        rootIdxBody,
+        quotas.space_index,
+        'call zhi_read("wiki/spaces/<space>/_index.md") or zhi_search(query="<topic>") to browse',
       );
     }
   }
@@ -668,10 +685,12 @@ export async function assembleFirstTurnPreRecall(
     embedder,
   );
 
-  // Exclude kinds already injected by A-tier startup context (preferences/principles/active/daily/index)
+  // Exclude kinds already injected by A-tier startup context (profile/preferences/active/daily/index)
   const A_TIER_KINDS = new Set([
     "index",
+    "profile",
     "preference",
+    "interest",
     "principle",
     "active",
     "daily",

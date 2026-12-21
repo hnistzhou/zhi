@@ -63,7 +63,7 @@
 
 ### 4.2 确定性程序门禁（不盲信模型输出）
 1. **双通道写入硬隔离（Session vs Ingest）**：
-   - **自动会话通道**（`codex`、`opencode`、`dsh`、`antigravity` 等 `hook_event` 桶）：仅允许产出 `preference / interest / principle / active / task` 与 `daily_summary`（服务 A/B 档记忆与偏好晋升），**程序层硬禁止新建或修改 `wiki/`**；若模型违规输出 `concept / decision / playbook` 或携带 `update_target_id`，代码强制降级为 `working/tasks/` 新建条目（清空 `update_target_id`），绝不污染 `wiki/` 或制造人工编辑冲突。
+   - **自动会话通道**（`codex`、`opencode`、`dsh`、`antigravity` 等 `hook_event` 桶）：仅允许产出 `preference / profile / active / task` 与 `daily_summary`（服务 A/B 档记忆与偏好晋升），**程序层硬禁止新建或修改 `wiki/`**；若模型违规输出 `concept / decision / playbook` 或携带 `update_target_id`，代码强制降级为 `working/tasks/` 新建条目（清空 `update_target_id`），绝不污染 `wiki/` 或制造人工编辑冲突。
    - **主动策展通道**（`ingest` 桶，来自 `zhi ingest` 主动导入的外部资料，或对话中用户显式调用 `zhi_remember`）：完整开放 `concept / decision / playbook`、Update-in-Place 与 `supersedes`，用于构建高质量 LLM-Wiki。
 2. **强溯源校验**：每条输出必须携带本次输入中真实存在的 `raw:<id>`，伪造或缺失直接丢弃（宪法第 6 条）。
 3. **人工优先保护**：改写类写入走 `writeDocumentAsAi`（冲突保留进 `staging/conflicts/`）；`profile/*.md` 新晋升偏好仅做尾部纯追加。
