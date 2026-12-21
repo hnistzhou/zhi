@@ -158,21 +158,15 @@ function targetPathForDoc(
     case "decision":
     case "playbook": {
       const folder = `${kind}s`;
-      if (scope.startsWith("space:")) {
-        return {
-          logicalPath: `wiki/spaces/${spaceSlug}/${folder}/${slug}.md`,
-          uri: `zhi://space/${spaceSlug}/${folder}/${slug}`,
-        };
-      }
       return {
-        logicalPath: `wiki/general/${folder}/${slug}.md`,
-        uri: `zhi://general/${folder}/${slug}`,
+        logicalPath: `wiki/spaces/${spaceSlug}/${folder}/${slug}.md`,
+        uri: `zhi://space/${spaceSlug}/${folder}/${slug}`,
       };
     }
     default:
       return {
-        logicalPath: `wiki/general/concepts/${slug}.md`,
-        uri: `zhi://general/concepts/${slug}`,
+        logicalPath: `wiki/spaces/${spaceSlug}/concepts/${slug}.md`,
+        uri: `zhi://space/${spaceSlug}/concepts/${slug}`,
       };
   }
 }
@@ -440,118 +434,109 @@ export async function refreshWikiIndexes(
           b.updatedAt.localeCompare(a.updatedAt) || a.path.localeCompare(b.path),
       );
 
-    if (space !== "general") {
-      const subIndexPath = `wiki/spaces/${space}/_index.md`;
-      const existingSub = await store.storage.read(subIndexPath);
-      const existingId = existingSub
-        ? (() => {
-            try {
-              return parseMarkdownDocument(existingSub.content).frontmatter.id;
-            } catch {
-              return generateUlid(now.getTime());
-            }
-          })()
-        : generateUlid(now.getTime());
+    const subIndexPath = `wiki/spaces/${space}/_index.md`;
+    const existingSub = await store.storage.read(subIndexPath);
+    const existingId = existingSub
+      ? (() => {
+          try {
+            return parseMarkdownDocument(existingSub.content).frontmatter.id;
+          } catch {
+            return generateUlid(now.getTime());
+          }
+        })()
+      : generateUlid(now.getTime());
 
-      const subCoverageTags = buildSpaceCoverageTags(entries, visibleHotPaths, 24);
-      const rawSubLines: string[] = [
-        `# Space: ${space}`,
-        "",
-        `> **stats**: ${entries.length} pages (${hotEntries.length} hot, ${entries.length - hotEntries.length} cold)`,
-      ];
-      if (subCoverageTags.length > 0) {
-        rawSubLines.push(
-          `> **tags (含冷页覆盖)**: ${subCoverageTags.map((t) => `\`${t}\``).join(", ")}`,
-        );
-      }
-
-      rawSubLines.push("", "## Hot");
-      if (visibleHot.length === 0) {
-        rawSubLines.push("- (none)");
-      } else {
-        for (const e of visibleHot) {
-          const rel = e.path.replace(`wiki/spaces/${space}/`, "").replace(/\.md$/, "");
-          const pinTag = e.pinned ? " [pinned]" : "";
-          rawSubLines.push(`- [${e.kind}]${pinTag} [[${rel}|${e.title}]]`);
-        }
-      }
-
-      if (coldOrMoreEntries.length > 0) {
-        rawSubLines.push("", "## Cold / More");
-        for (const e of coldOrMoreEntries) {
-          const rel = e.path.replace(`wiki/spaces/${space}/`, "").replace(/\.md$/, "");
-          const pinTag = e.pinned ? " [pinned]" : "";
-          rawSubLines.push(`- [${e.kind}]${pinTag} [[${rel}|${e.title}]]`);
-        }
-      }
-
-      const finalSubLines = capLinesToTokens(
-        rawSubLines,
-        diskIndexCapTokens,
-        (omitted) =>
-          `…（另有 ${omitted} 行超出 ${diskIndexCapTokens} tokens 目录上限，请用 \`zhi_search(scope="space:${space}")\` 或 \`grep\` 查阅）`,
+    const subCoverageTags = buildSpaceCoverageTags(entries, visibleHotPaths, 24);
+    const rawSubLines: string[] = [
+      `# Space: ${space}`,
+      "",
+      `> **stats**: ${entries.length} pages (${hotEntries.length} hot, ${entries.length - hotEntries.length} cold)`,
+    ];
+    if (subCoverageTags.length > 0) {
+      rawSubLines.push(
+        `> **tags (含冷页覆盖)**: ${subCoverageTags.map((t) => `\`${t}\``).join(", ")}`,
       );
+    }
 
-      await writeDocumentAsAi(
-        store.storage,
-        subIndexPath,
-        {
-          frontmatter: {
-            id: existingId,
-            uri: `zhi://space/${space}/index`,
-            scope: `space:${space}`,
-            kind: "index",
-            status: "active",
-            pinned: true,
-            ttl_days: null,
-            supersedes: [],
-            superseded_by: null,
-            sources: [],
-            entities: [space],
-            created_at: nowIso,
-            updated_at: nowIso,
-            last_ai_hash: null,
-          },
-          body: finalSubLines.join("\n"),
-        },
-        now,
-      );
-      if (index) await index.upsertFile(store, subIndexPath);
-
-      // Top-level wiki/index.md: structured by `## Space: <slug>` so `zhi_read("wiki/index.md", section="<space>")`
-      // jumps directly to one space and grep/glob sees every active hot + cold page (up to 10k tokens).
-      const topTags = buildSpaceCoverageTags(entries, visibleHotPaths, 24);
-      topLines.push(
-        "",
-        `## Space: ${space} (${entries.length} pages, ${hotEntries.length} hot)`,
-      );
-      if (topTags.length > 0) {
-        topLines.push(`- **tags**: ${topTags.map((t) => `\`${t}\``).join(", ")}`);
-      }
-      if (visibleHot.length > 0) {
-        topLines.push("### Hot");
-        for (const e of visibleHot) {
-          const rel = e.path.replace(/^wiki\//, "").replace(/\.md$/, "");
-          const pinTag = e.pinned ? " [pinned]" : "";
-          topLines.push(`- [${e.kind}]${pinTag} ${formatCompactWikiLink(rel, e.title)}`);
-        }
-      }
-      if (coldOrMoreEntries.length > 0) {
-        topLines.push("### Cold / More");
-        for (const e of coldOrMoreEntries) {
-          const rel = e.path.replace(/^wiki\//, "").replace(/\.md$/, "");
-          const pinTag = e.pinned ? " [pinned]" : "";
-          topLines.push(`- [${e.kind}]${pinTag} ${formatCompactWikiLink(rel, e.title)}`);
-        }
+    rawSubLines.push("", "## Hot");
+    if (visibleHot.length === 0) {
+      rawSubLines.push("- (none)");
+    } else {
+      for (const e of visibleHot) {
+        const rel = e.path.replace(`wiki/spaces/${space}/`, "").replace(/\.md$/, "");
+        const pinTag = e.pinned ? " [pinned]" : "";
+        rawSubLines.push(`- [${e.kind}]${pinTag} [[${rel}|${e.title}]]`);
       }
     }
-  }
 
-  topLines.push("", "## General");
-  const generalEntries = (spaces.get("general") ?? []).sort(sortByHotPriority);
-  for (const e of generalEntries) {
-    const rel = e.path.replace("wiki/", "").replace(/\.md$/, "");
-    topLines.push(`- [${e.kind}] ${formatCompactWikiLink(rel, e.title)}`);
+    if (coldOrMoreEntries.length > 0) {
+      rawSubLines.push("", "## Cold / More");
+      for (const e of coldOrMoreEntries) {
+        const rel = e.path.replace(`wiki/spaces/${space}/`, "").replace(/\.md$/, "");
+        const pinTag = e.pinned ? " [pinned]" : "";
+        rawSubLines.push(`- [${e.kind}]${pinTag} [[${rel}|${e.title}]]`);
+      }
+    }
+
+    const finalSubLines = capLinesToTokens(
+      rawSubLines,
+      diskIndexCapTokens,
+      (omitted) =>
+        `…（另有 ${omitted} 行超出 ${diskIndexCapTokens} tokens 目录上限，请用 \`zhi_search(scope="space:${space}")\` 或 \`grep\` 查阅）`,
+    );
+
+    await writeDocumentAsAi(
+      store.storage,
+      subIndexPath,
+      {
+        frontmatter: {
+          id: existingId,
+          uri: `zhi://space/${space}/index`,
+          scope: `space:${space}`,
+          kind: "index",
+          status: "active",
+          pinned: true,
+          ttl_days: null,
+          supersedes: [],
+          superseded_by: null,
+          sources: [],
+          entities: [space],
+          created_at: nowIso,
+          updated_at: nowIso,
+          last_ai_hash: null,
+        },
+        body: finalSubLines.join("\n"),
+      },
+      now,
+    );
+    if (index) await index.upsertFile(store, subIndexPath);
+
+    // Top-level wiki/index.md: structured by `## Space: <slug>` so `zhi_read("wiki/index.md", section="<space>")`
+    // jumps directly to one space and grep/glob sees every active hot + cold page (up to 10k tokens).
+    const topTags = buildSpaceCoverageTags(entries, visibleHotPaths, 24);
+    topLines.push(
+      "",
+      `## Space: ${space} (${entries.length} pages, ${hotEntries.length} hot)`,
+    );
+    if (topTags.length > 0) {
+      topLines.push(`- **tags**: ${topTags.map((t) => `\`${t}\``).join(", ")}`);
+    }
+    if (visibleHot.length > 0) {
+      topLines.push("### Hot");
+      for (const e of visibleHot) {
+        const rel = e.path.replace(/^wiki\//, "").replace(/\.md$/, "");
+        const pinTag = e.pinned ? " [pinned]" : "";
+        topLines.push(`- [${e.kind}]${pinTag} ${formatCompactWikiLink(rel, e.title)}`);
+      }
+    }
+    if (coldOrMoreEntries.length > 0) {
+      topLines.push("### Cold / More");
+      for (const e of coldOrMoreEntries) {
+        const rel = e.path.replace(/^wiki\//, "").replace(/\.md$/, "");
+        const pinTag = e.pinned ? " [pinned]" : "";
+        topLines.push(`- [${e.kind}]${pinTag} ${formatCompactWikiLink(rel, e.title)}`);
+      }
+    }
   }
 
   const finalTopLines = capLinesToTokens(
@@ -3277,8 +3262,7 @@ export async function generateDashboard(
     lines.push("- 暂无活跃 Wiki 页面");
   } else {
     for (const [space, st] of Array.from(spaceStats.entries()).sort()) {
-      const link =
-        space === "general" ? "general" : `[[spaces/${space}/_index|${space}]]`;
+      const link = `[[spaces/${space}/_index|${space}]]`;
       lines.push(`- ${link}：${st.hot} 热 / ${st.total} 活跃`);
     }
   }

@@ -13,10 +13,12 @@ import {
   type ConsolidationExtractionPayload,
   type LlmClient,
   archiveStaleActiveSections,
+  assembleStartupContext,
   captureHookEvent,
   consolidate,
   convertPdfXmlToMarkdown,
   forgetItem,
+  generateDashboard,
   ingestSource,
   lintStore,
   readAudit,
@@ -483,6 +485,54 @@ describe("Consolidation, Provenance Gate, TTL Decay, and Lint", () => {
       // Direct helper sanity check: no remaining stale sections -> returns empty
       const secondSweep = await archiveStaleActiveSections(store, index, 30, now);
       expect(secondSweep).toEqual([]);
+    } finally {
+      index.close();
+    }
+  });
+
+  test("personal-scoped wiki pages lazily route into wiki/spaces/general without top-level wiki/general", async () => {
+    const { home, store, index } = await makeFixture();
+    try {
+      const { existsSync } = await import("node:fs");
+      // Fresh store should not create wiki/general or empty wiki/spaces/general eagerly
+      expect(existsSync(path.join(home, "wiki", "general"))).toBe(false);
+      expect(existsSync(path.join(home, "wiki", "spaces", "general"))).toBe(false);
+      const initialIndex = (await store.storage.read("wiki/index.md"))!.content;
+      expect(initialIndex).not.toContain("## General");
+
+      // Explicitly remembering a personal-scoped concept writes lazily to wiki/spaces/general/
+      const res = await rememberItem(store, index, {
+        title: "Cross Space Heuristic",
+        content: "Measure latency percentiles (p50/p95/p99) instead of averages.",
+        scope: "personal",
+        kind: "concept",
+        entities: ["latency", "percentiles"],
+      });
+
+      expect(res.path).toBe("wiki/spaces/general/concepts/cross-space-heuristic.md");
+      expect(existsSync(path.join(home, "wiki", "general"))).toBe(false);
+
+      const savedDoc = parseMarkdownDocument((await store.storage.read(res.path))!.content);
+      expect(savedDoc.frontmatter.uri).toBe(
+        "zhi://space/general/concepts/cross-space-heuristic",
+      );
+
+      // Sub-index, top index, dashboard, and A-tier routing card all treat `general` uniformly
+      const subIdx = await store.storage.read("wiki/spaces/general/_index.md");
+      expect(subIdx?.content).toContain("# Space: general");
+      expect(subIdx?.content).toContain("Cross Space Heuristic");
+
+      const topIdx = (await store.storage.read("wiki/index.md"))!.content;
+      expect(topIdx).toContain("## Space: general");
+      expect(topIdx).not.toContain("## General");
+
+      await generateDashboard(store, index);
+      const dashboard = (await store.storage.read("wiki/_dashboard.md"))!.content;
+      expect(dashboard).toContain("[[spaces/general/_index|general]]");
+
+      const startup = await assembleStartupContext(store, { currentSpace: "personal" });
+      expect(startup.text).toContain("**space:general**");
+      expect(startup.text).toContain("Cross Space Heuristic");
     } finally {
       index.close();
     }

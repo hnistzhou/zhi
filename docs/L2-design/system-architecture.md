@@ -52,12 +52,11 @@
 │   ├── index.md                # 极简顶层总览
 │   ├── _dashboard.md           # 自动刷新的纯 Markdown 知识驾驶舱（派生视图，Obsidian 直开）
 │   ├── log.md                  # 变更审计日志（超限按月轮转至 wiki/logs/）
-│   ├── spaces/<space-slug>/
-│   │   ├── _index.md           # 空间子索引（MOC）
-│   │   ├── concepts/           # 领域概念与资料要点（是什么）
-│   │   ├── decisions/          # 架构/业务决策与约束（为什么）
-│   │   └── playbooks/          # 踩坑总结与操作做法（怎么做）
-│   └── general/                # 跨空间通用知识页
+│   └── spaces/<space-slug>/    # 各领域空间（scope: personal 通用知识按需落入 spaces/general/）
+│       ├── _index.md           # 空间子索引（MOC）
+│       ├── concepts/           # 领域概念与资料要点（是什么）
+│       ├── decisions/          # 架构/业务决策与约束（为什么）
+│       └── playbooks/          # 踩坑总结与操作做法（怎么做）
 │
 ├── staging/                    # 轻捕获缓冲与并发隔离区（不进知识层）
 │   ├── inbox/                  # Hook 独立追加文件：<harness>-<session>.jsonl

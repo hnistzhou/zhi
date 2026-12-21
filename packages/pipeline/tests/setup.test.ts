@@ -52,7 +52,7 @@ describe("zhi setup onboarding", () => {
       expect(report.config.models.embed?.model).toBe("bge-m3:latest");
       expect(report.embeddingVerified).toBe(true);
       expect(report.embeddingDimensions).toBe(4);
-      expect(report.reindex?.indexedEmbeddings).toBeGreaterThanOrEqual(5);
+      expect(report.reindex?.indexedEmbeddings).toBeGreaterThanOrEqual(4);
 
       expect(report.doctor.ok).toBe(true);
       const modelCheck = report.doctor.checks.find(

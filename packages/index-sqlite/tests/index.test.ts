@@ -123,7 +123,7 @@ describe("ZhiIndex (Slice 2)", () => {
     try {
       const report = await idx.reindex(store, embedder);
       expect(report.indexedDocuments).toBeGreaterThanOrEqual(7);
-      expect(report.indexedEmbeddings).toBeGreaterThanOrEqual(8);
+      expect(report.indexedEmbeddings).toBeGreaterThanOrEqual(7);
       expect(report.skippedFiles).toEqual([]);
 
       // Hybrid Chinese query should hit sqliteDoc via BM25 + vector AND pull playbookDoc via graph!

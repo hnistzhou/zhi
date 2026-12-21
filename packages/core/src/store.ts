@@ -88,7 +88,6 @@ export const STORE_DIRECTORIES = [
   "working/tasks",
   "wiki",
   "wiki/spaces",
-  "wiki/general",
   "staging",
   "staging/inbox",
   "staging/conflicts",
@@ -347,7 +346,7 @@ export class ZhiStore {
           kind: "index",
           pinned: true,
           nowIso,
-          body: "# Zhi Wiki Index\n\n## Spaces\n\n## General",
+          body: "# Zhi Wiki Index",
         }),
       },
     ];
